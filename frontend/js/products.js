@@ -73,6 +73,18 @@ async function initProductsCatalogPage() {
 
     // Pre-select category filter from URL param if present
     const urlCategory = getUrlParam('category');
+
+    // Sync category dropdown dynamically from MySQL (/api/categories)
+    if (categoryFilter) {
+        try {
+            const catRes = await apiFetch('/categories');
+            if (catRes && catRes.success && Array.isArray(catRes.categories) && catRes.categories.length > 0) {
+                categoryFilter.innerHTML = '<option value="all">All Categories</option>' +
+                    catRes.categories.map(c => `<option value="${c.category_id}">${escapeHTML(c.category_name)}</option>`).join('');
+            }
+        } catch (e) {}
+    }
+
     if (urlCategory && categoryFilter) {
         for (let i = 0; i < categoryFilter.options.length; i++) {
             const opt = categoryFilter.options[i];

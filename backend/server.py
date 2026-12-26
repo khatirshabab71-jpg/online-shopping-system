@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlparse, unquote
 
 # Import Backend Business Logic Modules
 from config import (
-    SERVER_HOST, SERVER_PORT, FRONTEND_DIR, 
+    SERVER_HOST, SERVER_PORT, FRONTEND_DIR, APP_URL,
     USE_HTTPS, SSL_CERT_FILE, SSL_KEY_FILE, IS_VERCEL
 )
 from database import init_db_schema
@@ -56,7 +56,10 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
         """
         self.send_response(status_code)
         self.send_header('Content-Type', content_type)
-        self.send_header('Access-Control-Allow-Origin', '*')
+        req_origin = self.headers.get('Origin', '')
+        if req_origin and req_origin.rstrip('/') == APP_URL.rstrip('/'):
+            self.send_header('Access-Control-Allow-Origin', req_origin)
+            self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE, PATCH')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Session-Token, X-CSRF-Token')
         
