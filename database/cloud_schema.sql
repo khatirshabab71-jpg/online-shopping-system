@@ -8,7 +8,7 @@ CREATE TABLE users (
     phone VARCHAR(20) NOT NULL,
     password VARCHAR(255) NOT NULL, -- scrypt salted password hash
     address TEXT NOT NULL,
-    is_verified TINYINT(1) DEFAULT 0,
+    is_verified TINYINT DEFAULT 0,
     email_verified_at DATETIME NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -57,7 +57,7 @@ CREATE TABLE login_attempts (
     identifier VARCHAR(100) NOT NULL,
     ip_address VARCHAR(45) NOT NULL,
     attempt_time DATETIME DEFAULT CURRENT_TIMESTAMP,
-    success TINYINT(1) DEFAULT 0,
+    success TINYINT DEFAULT 0,
     INDEX idx_login_ident (identifier, attempt_time),
     INDEX idx_login_ip (ip_address, attempt_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -81,7 +81,7 @@ CREATE TABLE products (
     stock INT NOT NULL DEFAULT 0 CHECK (stock >= 0),
     rating DECIMAL(2, 1) DEFAULT 4.5 CHECK (rating >= 1.0 AND rating <= 5.0),
     image VARCHAR(255) NOT NULL,
-    is_active TINYINT(1) DEFAULT 1,
+    is_active TINYINT DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (category_id) REFERENCES categories(category_id) ON DELETE CASCADE ON UPDATE CASCADE,
     INDEX idx_prod_cat (category_id),
@@ -118,7 +118,7 @@ CREATE TABLE reviews (
     rating INT NOT NULL CHECK (rating >= 1 AND rating <= 5),
     review_title VARCHAR(150) NOT NULL,
     review_text TEXT NOT NULL,
-    is_verified_purchase TINYINT(1) DEFAULT 0,
+    is_verified_purchase TINYINT DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE,
