@@ -24,7 +24,14 @@ async function initOrdersHistoryPage() {
 
     const res = await apiFetch('/orders');
 
-    if (!res || !res.success || !res.orders || res.orders.length === 0) {
+    if (!res || !res.success || !res.orders) {
+        ordersTableBody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding: 20px;" class="error-text">${escapeHTML(res ? res.message : 'Failed to load orders from server. Please try again.')}</td></tr>`;
+        if (ordersTable) ordersTable.classList.remove('hidden');
+        if (noOrdersMessage) noOrdersMessage.classList.add('hidden');
+        return;
+    }
+
+    if (res.orders.length === 0) {
         if (ordersTable) ordersTable.classList.add('hidden');
         if (noOrdersMessage) noOrdersMessage.classList.remove('hidden');
         return;

@@ -184,8 +184,9 @@ def get_admin_reviews(search_query: str = None):
 
     query += " ORDER BY r.created_at DESC"
     reviews = execute_query(query, tuple(params), fetchall=True)
-    if reviews:
-        for r in reviews:
-            r['created_at'] = (r['created_at'] or '').strftime('%Y-%m-%d') if hasattr(r['created_at'], 'strftime') else str(r['created_at'])[:10]
-            r['is_verified_purchase'] = bool(r.get('is_verified_purchase', 0))
-    return reviews if reviews is not None else []
+    if reviews is None:
+        return None
+    for r in reviews:
+        r['created_at'] = (r['created_at'] or '').strftime('%Y-%m-%d') if hasattr(r['created_at'], 'strftime') else str(r['created_at'])[:10]
+        r['is_verified_purchase'] = bool(r.get('is_verified_purchase', 0))
+    return reviews

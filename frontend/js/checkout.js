@@ -24,7 +24,13 @@ async function initCheckoutPage() {
 
     // 1. Fetch current cart from MySQL
     const cartRes = await apiFetch('/cart');
-    if (!cartRes || !cartRes.success || !cartRes.cart || cartRes.cart.items.length === 0) {
+    if (!cartRes || !cartRes.success || !cartRes.cart) {
+        showAlert('checkoutAlert', cartRes ? cartRes.message : 'Server or database error loading cart. Please try again.', 'error');
+        const submitBtn = document.getElementById('placeOrderBtn') || checkoutForm.querySelector('button[type="submit"]');
+        if (submitBtn) submitBtn.disabled = true;
+        return;
+    }
+    if (cartRes.cart.items.length === 0) {
         alert('Your shopping cart is empty. Please add items before checking out.');
         window.location.href = 'products.html';
         return;
@@ -143,7 +149,7 @@ async function initOrderConfirmationPage() {
             orderContainer.innerHTML = `
                 <div class="empty-state" style="padding: 40px; text-align: center;">
                     <h2>Order Not Found</h2>
-                    <p>${res ? res.message : 'Could not find the requested order record in the database.'}</p>
+                    <p>${escapeHTML(res ? res.message : 'Could not find the requested order record in the database.')}</p>
                     <a href="orders.html" class="btn-primary" style="margin-top: 15px;">View My Orders</a>
                 </div>
             `;

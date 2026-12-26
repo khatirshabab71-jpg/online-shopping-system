@@ -10,12 +10,19 @@ import hmac
 import secrets
 import hashlib
 from datetime import datetime, timedelta
-from database import execute_query
+from database import execute_query, get_db_connection
 from config import (
     SESSION_EXPIRY_DAYS, VERIFICATION_TOKEN_HOURS, 
     PASSWORD_RESET_MINUTES, MAX_LOGIN_ATTEMPTS, LOGIN_LOCKOUT_MINUTES
 )
 import email_service
+
+RESEND_VERIFICATION_COOLDOWN_SECONDS = 60
+RESEND_VERIFICATION_HOURLY_LIMIT = 5
+
+def _hash_token(raw_token: str) -> str:
+    """Returns SHA-256 hex digest for storing session or account tokens safely."""
+    return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
 
 # In-memory fallback tracking for rate-limiting when MySQL is offline
 _IN_MEMORY_LOGIN_ATTEMPTS = []
@@ -154,16 +161,20 @@ def record_login_attempt(identifier: str, ip_address: str, success: bool):
 
 def create_session(user_id: int, role: str = 'customer', ip_address: str = None, user_agent: str = None) -> str:
     """
-    Generates a cryptographically strong session token and records it in MySQL.
+    Generates a cryptographically strong session token and stores its SHA-256 hash in MySQL.
     Default validity: 7 days.
     """
+    if role not in ('customer', 'admin'):
+        return None
     session_token = secrets.token_hex(32)
+    session_hash = _hash_token(session_token)
     expires_at = datetime.now() + timedelta(days=SESSION_EXPIRY_DAYS)
     expires_str = expires_at.strftime('%Y-%m-%d %H:%M:%S')
+    safe_ua = (user_agent or '')[:255]
 
     result = execute_query(
         "INSERT INTO sessions (session_id, user_id, role, ip_address, user_agent, expires_at) VALUES (%s, %s, %s, %s, %s, %s)",
-        (session_token, user_id, role, ip_address, user_agent, expires_str),
+        (session_hash, user_id, role, ip_address, safe_ua, expires_str),
         commit=True
     )
     if result is not None:
@@ -172,17 +183,18 @@ def create_session(user_id: int, role: str = 'customer', ip_address: str = None,
 
 def get_session(session_token: str):
     """
-    Looks up an active session from MySQL.
+    Looks up an active session from MySQL using the SHA-256 hash of the presented token.
     Returns session dict with user_id and role, or None if invalid/expired.
     """
     if not session_token:
         return None
 
+    session_hash = _hash_token(session_token)
     session = execute_query(
         """SELECT session_id, user_id, role, ip_address, user_agent, expires_at 
            FROM sessions 
            WHERE session_id = %s AND expires_at > NOW()""",
-        (session_token,),
+        (session_hash,),
         fetchone=True
     )
     return session
@@ -193,29 +205,34 @@ def delete_session(session_token: str) -> bool:
     """
     if not session_token:
         return True
-    execute_query("DELETE FROM sessions WHERE session_id = %s", (session_token,), commit=True)
+    session_hash = _hash_token(session_token)
+    execute_query("DELETE FROM sessions WHERE session_id = %s", (session_hash,), commit=True)
     return True
 
-def revoke_all_user_sessions(user_id: int) -> bool:
+def revoke_all_user_sessions(user_id: int, role: str = 'customer') -> bool:
     """
-    Revokes all sessions across all browsers for a specific user (used after password reset/change).
+    Revokes all sessions across all browsers for a specific user and role
+    (prevents deleting admin sessions sharing the same numeric ID as a customer).
     """
-    execute_query("DELETE FROM sessions WHERE user_id = %s", (user_id,), commit=True)
+    execute_query("DELETE FROM sessions WHERE user_id = %s AND role = %s", (user_id, role), commit=True)
     return True
 
 # ----------------------------------------------------------------------
 # SINGLE-USE ACCOUNT TOKENS (Email Verification & Password Reset)
 # ----------------------------------------------------------------------
 
-def _generate_account_token(user_id: int, token_type: str, hours_valid: int = 24) -> str:
+def _generate_account_token(user_id: int, token_type: str, hours_valid: int = 24, minutes_valid: int = None) -> str:
     """
     Generates an unpredictable single-use token.
     Saves the SHA-256 hash of the token in the database to prevent token leakage.
     Returns the unhashed raw token string to send in the email link.
     """
     raw_token = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
-    expires_at = datetime.now() + timedelta(hours=hours_valid)
+    token_hash = _hash_token(raw_token)
+    if minutes_valid is not None:
+        expires_at = datetime.now() + timedelta(minutes=minutes_valid)
+    else:
+        expires_at = datetime.now() + timedelta(hours=hours_valid)
 
     execute_query(
         """INSERT INTO account_tokens (user_id, token_hash, token_type, expires_at) 
@@ -227,31 +244,53 @@ def _generate_account_token(user_id: int, token_type: str, hours_valid: int = 24
 
 def _consume_account_token(raw_token: str, token_type: str):
     """
-    Validates and atomically consumes a single-use token.
-    Returns the associated user_id if valid, or None if invalid/expired/used.
+    Validates and atomically consumes a single-use token in one connection.
+    Uses a conditional UPDATE (used_at IS NULL AND expires_at > NOW()) and checks rowcount == 1
+    so concurrent requests cannot consume the same token twice.
     """
-    if not raw_token:
+    if not raw_token or not isinstance(raw_token, str):
         return None
 
-    token_hash = hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
-    tok_row = execute_query(
-        """SELECT token_id, user_id, expires_at, used_at 
-           FROM account_tokens 
-           WHERE token_hash = %s AND token_type = %s AND used_at IS NULL AND expires_at > NOW()""",
-        (token_hash, token_type),
-        fetchone=True
-    )
-
-    if not tok_row:
+    token_hash = _hash_token(raw_token)
+    conn = get_db_connection()
+    if not conn:
         return None
 
-    # Mark as used atomically
-    execute_query(
-        "UPDATE account_tokens SET used_at = NOW() WHERE token_id = %s",
-        (tok_row['token_id'],),
-        commit=True
-    )
-    return tok_row['user_id']
+    cursor = None
+    try:
+        conn.autocommit = False
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """UPDATE account_tokens
+               SET used_at = NOW()
+               WHERE token_hash = %s AND token_type = %s
+                 AND used_at IS NULL AND expires_at > NOW()""",
+            (token_hash, token_type)
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            cursor.close()
+            conn.close()
+            return None
+
+        cursor.execute(
+            "SELECT user_id FROM account_tokens WHERE token_hash = %s AND token_type = %s",
+            (token_hash, token_type)
+        )
+        row = cursor.fetchone()
+        conn.commit()
+        cursor.close()
+        conn.close()
+        return row['user_id'] if row else None
+    except Exception:
+        try:
+            conn.rollback()
+            if cursor:
+                cursor.close()
+            conn.close()
+        except Exception:
+            pass
+        return None
 
 # ----------------------------------------------------------------------
 # USER REGISTRATION, LOGIN & VERIFICATION
@@ -305,6 +344,8 @@ def register_user(data: dict, ip_address: str = None, user_agent: str = None):
 
     # Create session
     token = create_session(user_id, role='customer', ip_address=ip_address, user_agent=user_agent)
+    if not token:
+        return {'success': False, 'message': 'Account created, but could not start a login session. Please try logging in.'}
 
     return {
         'success': True,
@@ -360,6 +401,8 @@ def login_user(data: dict, ip_address: str = '127.0.0.1', user_agent: str = ''):
         execute_query("UPDATE users SET password = %s WHERE user_id = %s", (new_hash, user['user_id']), commit=True)
 
     token = create_session(user['user_id'], role='customer', ip_address=ip_address, user_agent=user_agent)
+    if not token:
+        return {'success': False, 'message': 'Database error: Could not create login session. Please try again.'}
 
     # Never return password hash
     del user['password']
@@ -394,13 +437,40 @@ def verify_email_token(raw_token: str):
 
 def resend_verification_email(user_id: int):
     """
-    Issues a fresh email verification token and sends email.
+    Issues a fresh email verification token and sends email with backend cooldown & hourly limits.
     """
     user = execute_query("SELECT name, email, is_verified FROM users WHERE user_id = %s", (user_id,), fetchone=True)
     if not user:
         return {'success': False, 'message': 'User account not found.'}
     if user.get('is_verified'):
         return {'success': False, 'message': 'Account is already verified.'}
+
+    # 60-second cooldown check
+    recent = execute_query(
+        """SELECT created_at FROM account_tokens
+           WHERE user_id = %s AND token_type = 'email_verification'
+           ORDER BY created_at DESC LIMIT 1""",
+        (user_id,),
+        fetchone=True
+    )
+    if recent and recent.get('created_at'):
+        last_sent = recent['created_at']
+        if isinstance(last_sent, datetime):
+            elapsed = (datetime.now() - last_sent).total_seconds()
+            if elapsed < RESEND_VERIFICATION_COOLDOWN_SECONDS:
+                wait_sec = int(RESEND_VERIFICATION_COOLDOWN_SECONDS - elapsed) + 1
+                return {'success': False, 'message': f'Please wait {wait_sec} seconds before requesting another verification email.'}
+
+    # Hourly limit check
+    hourly = execute_query(
+        """SELECT COUNT(*) AS cnt FROM account_tokens
+           WHERE user_id = %s AND token_type = 'email_verification'
+             AND created_at > %s""",
+        (user_id, (datetime.now() - timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')),
+        fetchone=True
+    )
+    if hourly and hourly.get('cnt', 0) >= RESEND_VERIFICATION_HOURLY_LIMIT:
+        return {'success': False, 'message': 'Too many verification email requests. Please try again in an hour.'}
 
     verify_token = _generate_account_token(user_id, 'email_verification', hours_valid=VERIFICATION_TOKEN_HOURS)
     email_service.send_verification_email(user['email'], user['name'], verify_token)
@@ -410,7 +480,7 @@ def resend_verification_email(user_id: int):
 # FORGOT & RESET PASSWORD
 # ----------------------------------------------------------------------
 
-def request_password_reset(email: str):
+def request_password_reset(email: str, ip_address: str = '127.0.0.1'):
     """
     Initiates password reset flow.
     Returns generic success message regardless of whether the email exists (OWASP recommendation).
@@ -421,7 +491,7 @@ def request_password_reset(email: str):
 
     user = execute_query("SELECT user_id, name, email FROM users WHERE email = %s", (email,), fetchone=True)
     if user:
-        raw_token = _generate_account_token(user['user_id'], 'password_reset', hours_valid=1)
+        raw_token = _generate_account_token(user['user_id'], 'password_reset', minutes_valid=PASSWORD_RESET_MINUTES)
         email_service.send_password_reset_email(user['email'], user['name'], raw_token)
 
     return {
@@ -509,10 +579,10 @@ def update_profile(user_id: int, data: dict):
             commit=True
         )
         if res is not None:
-            # Revoke other sessions
-            execute_query("DELETE FROM sessions WHERE user_id = %s", (user_id,), commit=True)
+            # Revoke all customer sessions (do not touch admin sessions with the same numeric ID)
+            revoke_all_user_sessions(user_id, role='customer')
             email_service.send_password_changed_notification(user_row['email'], user_row['name'])
-            return {'success': True, 'message': 'Profile and password updated successfully! Please re-login on your other devices.'}
+            return {'success': True, 'message': 'Profile and password updated successfully! Please log in again with your new password.'}
     else:
         res = execute_query(
             "UPDATE users SET name = %s, phone = %s, address = %s WHERE user_id = %s",

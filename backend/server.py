@@ -12,7 +12,7 @@ import decimal
 import datetime
 import mimetypes
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, unquote
 
 # Import Backend Business Logic Modules
 from config import (
@@ -207,11 +207,11 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
 
         elif path == '/api/product':
             p_id = query.get('id', [None])[0]
-            if not p_id:
-                self._send_json({'success': False, 'message': 'Product ID parameter is required'}, 400)
+            if not p_id or not str(p_id).isdigit():
+                self._send_json({'success': False, 'message': 'A valid numeric product ID is required'}, 400)
                 return
 
-            prod = products.get_product_by_id(p_id)
+            prod = products.get_product_by_id(int(p_id))
             if prod:
                 self._send_json({'success': True, 'product': prod})
             else:
@@ -251,13 +251,19 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
             if not session:
                 self._send_json({'success': False, 'message': 'Authentication required. Please log in.'}, 401)
                 return
+            if session.get('role') != 'customer':
+                self._send_json({'success': False, 'message': 'Customer account required.'}, 403)
+                return
             profile = auth.get_user_profile(session['user_id'])
-            self._send_json(profile)
+            self._send_json(profile, 200 if profile.get('success') else 500)
             return
 
         elif path == '/api/cart':
             if not session:
                 self._send_json({'success': False, 'message': 'Authentication required to view cart.'}, 401)
+                return
+            if session.get('role') != 'customer':
+                self._send_json({'success': False, 'message': 'Customer account required.'}, 403)
                 return
             user_cart = cart.get_user_cart(session['user_id'])
             if user_cart is None:
@@ -270,6 +276,9 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
             if not session:
                 self._send_json({'success': False, 'message': 'Authentication required to view wishlist.'}, 401)
                 return
+            if session.get('role') != 'customer':
+                self._send_json({'success': False, 'message': 'Customer account required.'}, 403)
+                return
             user_wishlist = wishlist.get_user_wishlist(session['user_id'])
             if user_wishlist is None:
                 self._send_json({'success': False, 'message': 'Database error loading wishlist.'}, 500)
@@ -281,7 +290,13 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
             if not session:
                 self._send_json({'success': False, 'message': 'Authentication required to view orders.'}, 401)
                 return
+            if session.get('role') != 'customer':
+                self._send_json({'success': False, 'message': 'Customer account required.'}, 403)
+                return
             user_orders = orders.get_user_orders(session['user_id'])
+            if user_orders is None:
+                self._send_json({'success': False, 'message': 'Database error loading orders.'}, 500)
+                return
             self._send_json({'success': True, 'orders': user_orders})
             return
 
@@ -291,12 +306,12 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
                 return
 
             o_id = query.get('id', [None])[0]
-            if not o_id:
-                self._send_json({'success': False, 'message': 'Order ID is required'}, 400)
+            if not o_id or not str(o_id).isdigit():
+                self._send_json({'success': False, 'message': 'A valid numeric order ID is required'}, 400)
                 return
 
             is_adm = (session.get('role') == 'admin')
-            ord_item = orders.get_order_by_id(o_id, user_id=session['user_id'], is_admin=is_adm)
+            ord_item = orders.get_order_by_id(int(o_id), user_id=session['user_id'], is_admin=is_adm)
 
             if ord_item:
                 self._send_json({'success': True, 'order': ord_item})
@@ -322,22 +337,34 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
             elif path == '/api/admin/products':
                 search_q = query.get('search', [None])[0]
                 prods = admin.get_admin_products(search_q)
+                if prods is None:
+                    self._send_json({'success': False, 'message': 'Database error loading products.'}, 500)
+                    return
                 self._send_json({'success': True, 'products': prods})
 
             elif path == '/api/admin/users':
                 search_q = query.get('search', [None])[0]
                 users = admin.get_admin_users(search_q)
+                if users is None:
+                    self._send_json({'success': False, 'message': 'Database error loading users.'}, 500)
+                    return
                 self._send_json({'success': True, 'users': users})
 
             elif path == '/api/admin/orders':
                 status_f = query.get('status', [None])[0]
                 search_q = query.get('search', [None])[0]
                 admin_orders = admin.get_admin_orders(status_f, search_q)
+                if admin_orders is None:
+                    self._send_json({'success': False, 'message': 'Database error loading orders.'}, 500)
+                    return
                 self._send_json({'success': True, 'orders': admin_orders})
 
             elif path == '/api/admin/reviews':
                 search_q = query.get('search', [None])[0]
                 revs = reviews.get_admin_reviews(search_q)
+                if revs is None:
+                    self._send_json({'success': False, 'message': 'Database error loading reviews.'}, 500)
+                    return
                 self._send_json({'success': True, 'reviews': revs})
 
             else:
@@ -418,6 +445,9 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
         if path in customer_routes:
             if not session:
                 self._send_json({'success': False, 'message': 'Authentication required. Please log in.'}, 401)
+                return
+            if path != '/api/reviews/delete' and session.get('role') != 'customer':
+                self._send_json({'success': False, 'message': 'Customer account required for this action.'}, 403)
                 return
 
             user_id = session['user_id']
@@ -503,8 +533,10 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
                 o_id = data.get('order_id')
                 new_status = data.get('status')
                 notes = data.get('notes')
-                res = admin.update_order_status(o_id, new_status, notes=notes)
-                self._send_json(res)
+                admin_name = admin.get_admin_username(session['user_id'])
+                res = admin.update_order_status(o_id, new_status, admin_username=admin_name, notes=notes)
+                status_code = 200 if res.get('success') else 400
+                self._send_json(res, status_code)
 
             elif path == '/api/admin/review/delete':
                 r_id = data.get('review_id')
@@ -522,15 +554,25 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
         Serves HTML, CSS, JS, and image files safely from frontend directory.
         Includes path traversal mitigation.
         """
-        if req_path == '/' or req_path == '':
-            req_path = '/index.html'
+        decoded_path = unquote(req_path)
+        if '\x00' in decoded_path:
+            self._set_headers(403, 'text/html')
+            self.wfile.write(b'<h1>403 Forbidden</h1>')
+            return
 
-        clean_path = req_path.lstrip('/')
-        file_path = os.path.normpath(os.path.join(FRONTEND_DIR, clean_path))
-        abs_frontend = os.path.abspath(FRONTEND_DIR)
+        if decoded_path == '/' or decoded_path == '':
+            decoded_path = '/index.html'
 
-        # Path traversal guard
-        if not os.path.abspath(file_path).startswith(abs_frontend):
+        clean_path = decoded_path.lstrip('/\\')
+        abs_frontend = os.path.realpath(FRONTEND_DIR)
+        file_path = os.path.realpath(os.path.join(abs_frontend, clean_path))
+
+        # Strict path traversal containment guard (prevents sibling-prefix bypass)
+        try:
+            in_frontend = os.path.commonpath([abs_frontend, file_path]) == abs_frontend
+        except ValueError:
+            in_frontend = False
+        if not in_frontend:
             self._set_headers(403, 'text/html')
             self.wfile.write(b'<h1>403 Forbidden</h1>')
             return
@@ -559,9 +601,9 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
                 content = f.read()
             self._set_headers(200, content_type)
             self.wfile.write(content)
-        except Exception as e:
+        except Exception:
             self._set_headers(500, 'text/html')
-            self.wfile.write(f'<h1>500 Internal Server Error</h1><p>{str(e)}</p>'.encode('utf-8'))
+            self.wfile.write(b'<h1>500 Internal Server Error</h1><p>Could not serve requested file.</p>')
 
 def run_server():
     """

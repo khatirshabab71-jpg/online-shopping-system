@@ -25,8 +25,8 @@ async function apiFetch(endpoint, method = 'GET', data = null, isAdmin = false) 
             'Content-Type': 'application/json'
         };
 
-        // Attach appropriate bearer token
-        const token = isAdmin ? getAdminToken() : (getAuthToken() || getAdminToken());
+        // Attach appropriate bearer token (keep customer and admin tokens isolated)
+        const token = isAdmin ? getAdminToken() : getAuthToken();
         if (token) {
             headers['Authorization'] = `Bearer ${token}`;
             headers['X-Session-Token'] = token;
@@ -59,14 +59,17 @@ async function apiFetch(endpoint, method = 'GET', data = null, isAdmin = false) 
                     removeUserSession();
                 }
             }
-            return result || { success: false, message: `Server error (${response.status})` };
+            const errObj = result || { success: false, message: `Server error (${response.status})` };
+            errObj.status = response.status;
+            return errObj;
         }
 
         return result || { success: true };
     } catch (err) {
         console.error('API Fetch Network Error:', err);
         return { 
-            success: false, 
+            success: false,
+            status: 0,
             message: 'Server is currently offline or unreachable. Please verify Python server is running.' 
         };
     }
@@ -256,6 +259,22 @@ function escapeHTML(str) {
         "'": '&#39;',
         '"': '&quot;'
     }[tag] || tag));
+}
+
+function safeImageUrl(url) {
+    const fallback = 'images/phone.jpg';
+    if (!url || typeof url !== 'string') return fallback;
+    const trimmed = url.trim();
+    if ((trimmed.startsWith('images/') || trimmed.startsWith('/images/')) && !trimmed.includes('..')) {
+        return escapeHTML(trimmed);
+    }
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            return escapeHTML(parsed.href);
+        }
+    } catch (e) {}
+    return fallback;
 }
 
 // Document Ready Initialization

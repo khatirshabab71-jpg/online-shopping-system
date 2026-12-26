@@ -4,20 +4,53 @@ Admin Management Backend Module (Pure Python + MySQL)
 Includes product management, status updating, review moderation, and email alerts.
 """
 
-from database import execute_query
-from auth import verify_password, hash_password, create_session
+from urllib.parse import urlparse
+from database import execute_query, get_db_connection
+from auth import (
+    verify_password, hash_password, create_session,
+    check_login_rate_limit, record_login_attempt
+)
 import email_service
 
-def admin_login(data: dict, ip_address: str = None, user_agent: str = None):
+ALLOWED_ORDER_TRANSITIONS = {
+    'Pending': {'Confirmed', 'Processing', 'Shipped', 'Cancelled'},
+    'Confirmed': {'Processing', 'Shipped', 'Cancelled'},
+    'Processing': {'Shipped', 'Cancelled'},
+    'Shipped': {'Delivered'},
+    'Delivered': set(),
+    'Cancelled': set()
+}
+
+def _is_safe_image_url(url: str) -> bool:
+    """Allows only local relative image paths or http(s) URLs."""
+    if not url:
+        return False
+    u = url.strip()
+    if u.startswith(('images/', '/images/')) and '..' not in u:
+        return True
+    parsed = urlparse(u)
+    return parsed.scheme in ('http', 'https') and bool(parsed.netloc)
+
+def get_admin_username(admin_id: int) -> str:
+    """Returns admin username for audit trails."""
+    row = execute_query("SELECT username FROM admins WHERE admin_id = %s", (admin_id,), fetchone=True)
+    return row['username'] if row and row.get('username') else 'admin'
+
+def admin_login(data: dict, ip_address: str = '127.0.0.1', user_agent: str = ''):
     """
-    Authenticates administrator access against the admins table in MySQL.
+    Authenticates administrator access against the admins table in MySQL with rate limiting.
     Creates a server-managed admin session upon success.
     """
     username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
+    password = data.get('password', '')
 
     if not username or not password:
         return {'success': False, 'message': 'Username and password are required.'}
+
+    identifier = f"admin:{username.lower()}"
+    allowed, rate_msg = check_login_rate_limit(identifier, ip_address or '127.0.0.1')
+    if not allowed:
+        return {'success': False, 'message': rate_msg}
 
     db_admin = execute_query(
         "SELECT admin_id, username, password FROM admins WHERE username = %s",
@@ -26,11 +59,15 @@ def admin_login(data: dict, ip_address: str = None, user_agent: str = None):
     )
 
     if not db_admin:
+        record_login_attempt(identifier, ip_address or '127.0.0.1', success=False)
         return {'success': False, 'message': 'Invalid administrator credentials.'}
 
     stored_hash = db_admin.get('password', '')
     if not verify_password(password, stored_hash):
+        record_login_attempt(identifier, ip_address or '127.0.0.1', success=False)
         return {'success': False, 'message': 'Invalid administrator credentials.'}
+
+    record_login_attempt(identifier, ip_address or '127.0.0.1', success=True)
 
     # Auto-upgrade password to modern scrypt hash if stored in legacy or plaintext format
     if not stored_hash.startswith('scrypt$'):
@@ -38,6 +75,8 @@ def admin_login(data: dict, ip_address: str = None, user_agent: str = None):
         execute_query("UPDATE admins SET password = %s WHERE admin_id = %s", (new_hash, db_admin['admin_id']), commit=True)
 
     token = create_session(db_admin['admin_id'], role='admin', ip_address=ip_address, user_agent=user_agent)
+    if not token:
+        return {'success': False, 'message': 'Database error: Could not create admin session.'}
 
     return {
         'success': True,
@@ -94,17 +133,18 @@ def get_admin_products(search_query=None):
 
     query += " ORDER BY p.product_id DESC"
     products = execute_query(query, tuple(params), fetchall=True)
-    if products:
-        for p in products:
-            p['id'] = p['product_id']
-            p['name'] = p['product_name']
-    return products if products is not None else []
+    if products is None:
+        return None
+    for p in products:
+        p['id'] = p['product_id']
+        p['name'] = p['product_name']
+    return products
 
 def add_product(data: dict):
     """
     Adds a new product to store inventory in MySQL.
     """
-    name = data.get('productName', '').strip()
+    name = str(data.get('productName', '')).strip()
     try:
         category_id = int(data.get('categoryId', 1))
         price = float(data.get('price', 0))
@@ -114,11 +154,17 @@ def add_product(data: dict):
     except (ValueError, TypeError):
         return {'success': False, 'message': 'Invalid numeric product input values.'}
 
-    image = data.get('image', '').strip() or 'images/phone.jpg'
-    description = data.get('description', '').strip()
+    image = str(data.get('image', '')).strip() or 'images/phone.jpg'
+    description = str(data.get('description', '')).strip()
 
     if not name or price <= 0 or stock < 0:
         return {'success': False, 'message': 'Product name, valid price (>0), and stock (>=0) are required.'}
+    if discount < 0 or discount > 100:
+        return {'success': False, 'message': 'Discount must be between 0 and 100.'}
+    if rating < 1.0 or rating > 5.0:
+        return {'success': False, 'message': 'Rating must be between 1.0 and 5.0.'}
+    if not _is_safe_image_url(image):
+        return {'success': False, 'message': 'Image must be a local images/... path or http(s) URL.'}
 
     prod_id = execute_query(
         """INSERT INTO products (category_id, product_name, description, price, discount, stock, rating, image, is_active) 
@@ -143,16 +189,22 @@ def update_product(data: dict):
         discount = int(data.get('discount', 0))
         stock = int(data.get('stock', 0))
         rating = float(data.get('rating', 4.5))
-        is_active = int(data.get('is_active', 1))
+        is_active = 1 if int(data.get('is_active', 1)) else 0
     except (ValueError, TypeError):
         return {'success': False, 'message': 'Invalid numeric product inputs.'}
 
-    name = data.get('productName', '').strip()
-    image = data.get('image', '').strip()
-    description = data.get('description', '').strip()
+    name = str(data.get('productName', '')).strip()
+    image = str(data.get('image', '')).strip()
+    description = str(data.get('description', '')).strip()
 
-    if not product_id or not name or price <= 0:
-        return {'success': False, 'message': 'Product ID, valid name, and price are required.'}
+    if not product_id or not name or price <= 0 or stock < 0:
+        return {'success': False, 'message': 'Product ID, valid name, price (>0), and stock (>=0) are required.'}
+    if discount < 0 or discount > 100:
+        return {'success': False, 'message': 'Discount must be between 0 and 100.'}
+    if rating < 1.0 or rating > 5.0:
+        return {'success': False, 'message': 'Rating must be between 1.0 and 5.0.'}
+    if not _is_safe_image_url(image):
+        return {'success': False, 'message': 'Image must be a local images/... path or http(s) URL.'}
 
     res = execute_query(
         """UPDATE products 
@@ -202,10 +254,11 @@ def get_admin_users(search_query=None):
 
     query += " ORDER BY user_id DESC"
     users = execute_query(query, tuple(params), fetchall=True)
-    if users:
-        for u in users:
-            u['is_verified'] = bool(u.get('is_verified', 0))
-    return users if users is not None else []
+    if users is None:
+        return None
+    for u in users:
+        u['is_verified'] = bool(u.get('is_verified', 0))
+    return users
 
 def get_admin_orders(status_filter=None, search_query=None):
     """
@@ -235,69 +288,123 @@ def get_admin_orders(status_filter=None, search_query=None):
 
     query += " ORDER BY o.order_date DESC"
     orders = execute_query(query, tuple(params), fetchall=True)
+    if orders is None:
+        return None
 
-    if orders:
-        for o in orders:
-            items = execute_query(
-                """SELECT oi.order_item_id, oi.product_id, oi.quantity, oi.price, p.product_name 
-                   FROM order_items oi
-                   JOIN products p ON oi.product_id = p.product_id
-                   WHERE oi.order_id = %s""",
-                (o['order_id'],),
-                fetchall=True
-            )
-            o['items'] = items if items else []
+    for o in orders:
+        items = execute_query(
+            """SELECT oi.order_item_id, oi.product_id, oi.quantity, oi.price, p.product_name 
+               FROM order_items oi
+               JOIN products p ON oi.product_id = p.product_id
+               WHERE oi.order_id = %s""",
+            (o['order_id'],),
+            fetchall=True
+        )
+        o['items'] = items if items else []
 
-    return orders if orders is not None else []
+    return orders
 
 def update_order_status(order_id: int, new_status: str, admin_username: str = 'admin', notes: str = None):
     """
-    Updates customer order status: Pending, Confirmed, Processing, Shipped, Delivered, Cancelled.
-    Records audit entry in order_status_history and notifies customer by email.
+    Updates customer order status with transition checks and atomic audit logging.
+    Restores stock exactly once when cancelling a pre-shipment order.
     """
-    valid_statuses = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled']
+    valid_statuses = list(ALLOWED_ORDER_TRANSITIONS.keys())
     if new_status not in valid_statuses:
         return {'success': False, 'message': f'Invalid status. Must be one of: {", ".join(valid_statuses)}'}
 
     try:
+        if isinstance(order_id, bool) or isinstance(order_id, float):
+            raise ValueError()
         o_id = int(order_id)
+        if o_id <= 0:
+            raise ValueError()
     except (ValueError, TypeError):
         return {'success': False, 'message': 'Invalid order ID format.'}
 
-    # 1. Update order status
-    res = execute_query(
-        "UPDATE orders SET order_status = %s WHERE order_id = %s",
-        (new_status, o_id),
-        commit=True
-    )
+    conn = get_db_connection()
+    if not conn:
+        return {'success': False, 'message': 'Database connection error.'}
 
-    if res is None:
-        return {'success': False, 'message': 'Failed to update order status in database.'}
+    cursor = None
+    try:
+        conn.autocommit = False
+        cursor = conn.cursor(dictionary=True)
 
-    # 2. Record in order_status_history audit trail
-    execute_query(
-        """INSERT INTO order_status_history (order_id, status, changed_by, notes)
-           VALUES (%s, %s, %s, %s)""",
-        (o_id, new_status, admin_username, notes or f"Status changed to {new_status}"),
-        commit=True
-    )
+        cursor.execute(
+            """SELECT o.order_id, o.order_status, u.name, u.email
+               FROM orders o
+               JOIN users u ON o.user_id = u.user_id
+               WHERE o.order_id = %s
+               FOR UPDATE""",
+            (o_id,)
+        )
+        order_info = cursor.fetchone()
+        if not order_info:
+            conn.rollback()
+            cursor.close()
+            conn.close()
+            return {'success': False, 'message': 'Order not found.'}
 
-    # 3. Notify customer by email asynchronously
-    order_info = execute_query(
-        """SELECT o.order_id, u.name, u.email 
-           FROM orders o 
-           JOIN users u ON o.user_id = u.user_id 
-           WHERE o.order_id = %s""",
-        (o_id,),
-        fetchone=True
-    )
-    if order_info:
+        current_status = order_info['order_status']
+        if current_status == new_status:
+            conn.rollback()
+            cursor.close()
+            conn.close()
+            return {'success': True, 'message': f'Order #{o_id} is already {new_status}.'}
+
+        if new_status not in ALLOWED_ORDER_TRANSITIONS.get(current_status, set()):
+            conn.rollback()
+            cursor.close()
+            conn.close()
+            return {
+                'success': False,
+                'message': f'Invalid status transition: cannot change order from {current_status} to {new_status}.'
+            }
+
+        # Restore stock exactly once on cancellation before shipment
+        if new_status == 'Cancelled' and current_status in ('Pending', 'Confirmed', 'Processing'):
+            cursor.execute(
+                "SELECT product_id, quantity FROM order_items WHERE order_id = %s ORDER BY product_id ASC",
+                (o_id,)
+            )
+            for item in cursor.fetchall():
+                cursor.execute(
+                    "UPDATE products SET stock = stock + %s WHERE product_id = %s",
+                    (item['quantity'], item['product_id'])
+                )
+
+        # Update order status
+        cursor.execute("UPDATE orders SET order_status = %s WHERE order_id = %s", (new_status, o_id))
+
+        # Record in order_status_history audit trail
+        safe_notes = str(notes).strip()[:255] if notes else f"Status changed from {current_status} to {new_status}"
+        cursor.execute(
+            """INSERT INTO order_status_history (order_id, status, changed_by, notes)
+               VALUES (%s, %s, %s, %s)""",
+            (o_id, new_status, admin_username, safe_notes)
+        )
+
+        conn.commit()
+        cursor.close()
+        conn.close()
+
+        # Notify customer by email after commit succeeds
         email_service.send_order_status_update_email(
             order_info['email'],
             order_info['name'],
             o_id,
             new_status,
-            notes
+            safe_notes
         )
 
-    return {'success': True, 'message': f'Order #{order_id} status updated to {new_status}. Customer notified.'}
+        return {'success': True, 'message': f'Order #{o_id} status updated to {new_status}. Customer notified.'}
+    except Exception:
+        try:
+            conn.rollback()
+            if cursor:
+                cursor.close()
+            conn.close()
+        except Exception:
+            pass
+        return {'success': False, 'message': 'Failed to update order status in database.'}

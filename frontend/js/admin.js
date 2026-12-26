@@ -155,7 +155,7 @@ async function initAdminProductsPage() {
 
             tr.innerHTML = `
                 <td>#${p.product_id}</td>
-                <td><img src="../${escapeHTML(p.image)}" alt="${escapeHTML(p.product_name)}" class="table-thumb" onerror="this.onerror=null; this.src='https://via.placeholder.com/40';"></td>
+                <td><img src="../${safeImageUrl(p.image)}" alt="${escapeHTML(p.product_name)}" class="table-thumb" onerror="this.onerror=null; this.src='https://via.placeholder.com/40';"></td>
                 <td><strong>${escapeHTML(p.product_name)}</strong></td>
                 <td>${escapeHTML(p.category_name || 'General')}</td>
                 <td>${formatCurrency(p.price)}</td>

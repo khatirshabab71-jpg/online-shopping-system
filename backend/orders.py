@@ -5,31 +5,38 @@ Includes status history audit logging and asynchronous email notifications.
 """
 
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 from database import get_db_connection, execute_query
 from config import FIXED_SHIPPING_FEE
 import email_service
 
+def _to_money(value) -> Decimal:
+    """Converts numeric values to 2-decimal-place Decimal using ROUND_HALF_UP."""
+    return Decimal(str(value)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
 def create_order(user_id: int, data: dict):
     """
     Places an order in a single atomic MySQL transaction.
-    - Re-checks stock and locks products (FOR UPDATE)
-    - Computes totals strictly from database prices
+    - Re-checks stock and locks products in deterministic order (FOR UPDATE)
+    - Uses Decimal arithmetic strictly from database prices
     - Inserts order header and order_items
-    - Reduces product stock
+    - Reduces product stock with non-negative guard (stock >= qty)
     - Clears user's cart
     - Logs status change into order_status_history
     - Commits transaction; on any error rolls back completely
-    - Fires order confirmation email in background thread without delaying HTTP response.
+    - Fires order confirmation email without delaying checkout persistence.
     """
-    address = data.get('address', '').strip()
-    city = data.get('city', '').strip()
-    postal_code = data.get('postalCode', '').strip()
+    address = str(data.get('address', '')).strip()
+    city = str(data.get('city', '')).strip()
+    postal_code = str(data.get('postalCode', '')).strip()
 
     full_address_parts = [p for p in [address, city, postal_code] if p]
     full_address = ', '.join(full_address_parts) if full_address_parts else address
 
     if not full_address or len(full_address) < 5:
         return {'success': False, 'message': 'Complete delivery address is required.'}
+    if len(full_address) > 500:
+        return {'success': False, 'message': 'Delivery address is too long.'}
 
     conn = get_db_connection()
     if not conn:
@@ -40,13 +47,14 @@ def create_order(user_id: int, data: dict):
         conn.autocommit = False
         cursor = conn.cursor(dictionary=True)
 
-        # 1. Fetch user's cart with row locking (FOR UPDATE)
+        # 1. Fetch user's cart with deterministic product lock ordering (prevents deadlocks)
         cursor.execute("""
             SELECT c.cart_id, c.quantity, p.product_id, p.product_name, 
                    p.price, p.discount, p.stock, p.is_active
             FROM cart c
             JOIN products p ON c.product_id = p.product_id
             WHERE c.user_id = %s
+            ORDER BY p.product_id ASC
             FOR UPDATE
         """, (user_id,))
         cart_items = cursor.fetchall()
@@ -57,9 +65,9 @@ def create_order(user_id: int, data: dict):
             conn.close()
             return {'success': False, 'message': 'Your shopping cart is empty.'}
 
-        # 2. Validate stock & calculate server-side totals
+        # 2. Validate stock & calculate server-side totals with Decimal
         order_items_to_save = []
-        subtotal = 0.0
+        subtotal = Decimal('0.00')
 
         for item in cart_items:
             if item.get('is_active') == 0:
@@ -69,7 +77,7 @@ def create_order(user_id: int, data: dict):
                 return {'success': False, 'message': f"Product '{item['product_name']}' is no longer active."}
 
             qty = item['quantity']
-            if qty <= 0:
+            if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
                 conn.rollback()
                 cursor.close()
                 conn.close()
@@ -84,10 +92,12 @@ def create_order(user_id: int, data: dict):
                     'message': f"Insufficient stock for '{item['product_name']}'. Only {item['stock']} available."
                 }
 
-            price = float(item['price'])
-            discount = float(item.get('discount', 0))
-            unit_price = round(price * (1.0 - discount / 100.0), 2)
-            line_total = round(unit_price * qty, 2)
+            price = _to_money(item['price'])
+            discount = Decimal(str(item.get('discount', 0) or 0))
+            if discount < Decimal('0') or discount > Decimal('100'):
+                discount = Decimal('0')
+            unit_price = _to_money(price * (Decimal('1') - discount / Decimal('100')))
+            line_total = _to_money(unit_price * qty)
             subtotal += line_total
 
             order_items_to_save.append({
@@ -97,7 +107,8 @@ def create_order(user_id: int, data: dict):
                 'price': unit_price
             })
 
-        final_total = round(subtotal + FIXED_SHIPPING_FEE, 2)
+        shipping_fee = _to_money(FIXED_SHIPPING_FEE)
+        final_total = _to_money(subtotal + shipping_fee)
         order_date_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
         # 3. Insert into orders table (Cash on Delivery)
@@ -108,9 +119,9 @@ def create_order(user_id: int, data: dict):
         
         order_id = cursor.lastrowid
         if not order_id:
-            raise Exception("Failed to insert order record.")
+            raise RuntimeError("Failed to insert order record.")
 
-        # 4. Insert each order item and decrement product stock
+        # 4. Insert each order item and decrement product stock atomically
         for oi in order_items_to_save:
             cursor.execute("""
                 INSERT INTO order_items (order_id, product_id, quantity, price)
@@ -118,8 +129,12 @@ def create_order(user_id: int, data: dict):
             """, (order_id, oi['product_id'], oi['quantity'], oi['price']))
 
             cursor.execute("""
-                UPDATE products SET stock = stock - %s WHERE product_id = %s
-            """, (oi['quantity'], oi['product_id']))
+                UPDATE products
+                SET stock = stock - %s
+                WHERE product_id = %s AND stock >= %s
+            """, (oi['quantity'], oi['product_id'], oi['quantity']))
+            if cursor.rowcount != 1:
+                raise RuntimeError("Stock check failed during checkout.")
 
         # 5. Clear cart for user
         cursor.execute("DELETE FROM cart WHERE user_id = %s", (user_id,))
@@ -135,14 +150,14 @@ def create_order(user_id: int, data: dict):
         cursor.close()
         conn.close()
 
-        # 8. Asynchronously send email notification (non-blocking)
+        # 8. Send email notification without rolling back committed order
         user_info = execute_query("SELECT name, email FROM users WHERE user_id = %s", (user_id,), fetchone=True)
         if user_info:
             email_service.send_order_placed_email(
                 user_info['email'],
                 user_info['name'],
                 order_id,
-                final_total,
+                float(final_total),
                 full_address,
                 order_items_to_save
             )
@@ -151,7 +166,9 @@ def create_order(user_id: int, data: dict):
             'success': True,
             'message': 'Order placed successfully!',
             'order_id': order_id,
-            'total_amount': final_total
+            'subtotal': float(subtotal),
+            'shipping_fee': float(shipping_fee),
+            'total_amount': float(final_total)
         }
 
     except Exception as err:
@@ -163,14 +180,15 @@ def create_order(user_id: int, data: dict):
                 conn.close()
             except Exception:
                 pass
-        print(f"Transaction Rollback Error: {err}")
-        return {'success': False, 'message': f'Order could not be saved: {str(err)}'}
+        print(f"Transaction Rollback Error ({type(err).__name__})")
+        return {'success': False, 'message': 'Order could not be saved due to a server or stock error. Your cart was not changed.'}
 
 def get_user_orders(user_id: int):
     """
     Retrieves previous orders placed by the authenticated customer only.
+    Returns None on database error so API reports HTTP 500 rather than empty success.
     """
-    db_orders = execute_query(
+    return execute_query(
         """SELECT order_id, user_id, total_amount, payment_method, 
                   shipping_address, order_status, order_date 
            FROM orders 
@@ -179,13 +197,21 @@ def get_user_orders(user_id: int):
         (user_id,),
         fetchall=True
     )
-    return db_orders if db_orders is not None else []
 
 def get_order_by_id(order_id: int, user_id: int = None, is_admin: bool = False):
     """
     Fetches full order details including line items and status history.
     Enforces ownership: non-admin users can only view their own orders.
     """
+    try:
+        if isinstance(order_id, bool) or isinstance(order_id, float):
+            return None
+        o_id = int(order_id)
+        if o_id <= 0:
+            return None
+    except (ValueError, TypeError):
+        return None
+
     db_order = execute_query(
         """SELECT o.order_id, o.user_id, o.total_amount, o.payment_method, 
                   o.shipping_address, o.order_status, o.order_date,
@@ -193,7 +219,7 @@ def get_order_by_id(order_id: int, user_id: int = None, is_admin: bool = False):
            FROM orders o
            JOIN users u ON o.user_id = u.user_id
            WHERE o.order_id = %s""",
-        (order_id,),
+        (o_id,),
         fetchone=True
     )
 
@@ -210,7 +236,7 @@ def get_order_by_id(order_id: int, user_id: int = None, is_admin: bool = False):
            FROM order_items oi
            JOIN products p ON oi.product_id = p.product_id
            WHERE oi.order_id = %s""",
-        (order_id,),
+        (o_id,),
         fetchall=True
     )
 
@@ -219,7 +245,7 @@ def get_order_by_id(order_id: int, user_id: int = None, is_admin: bool = False):
            FROM order_status_history 
            WHERE order_id = %s 
            ORDER BY created_at ASC""",
-        (order_id,),
+        (o_id,),
         fetchall=True
     )
 

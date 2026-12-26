@@ -172,8 +172,12 @@ async function initProfilePage() {
     // Fetch verified profile from Python backend
     const res = await apiFetch('/me');
     if (!res || !res.success || !res.user) {
-        removeUserSession();
-        window.location.href = 'login.html';
+        if (res && res.status === 401) {
+            removeUserSession();
+            window.location.href = 'login.html';
+            return;
+        }
+        showAlert('profileAlert', res ? res.message : 'Could not load profile from server. Please try again.', 'error');
         return;
     }
 

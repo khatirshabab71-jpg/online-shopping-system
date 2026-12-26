@@ -29,7 +29,13 @@ async function initWishlistPage() {
 
     const res = await apiFetch('/wishlist');
 
-    if (!res || !res.success || !res.wishlist || res.wishlist.items.length === 0) {
+    if (!res || !res.success || !res.wishlist) {
+        container.innerHTML = `<div class="alert-message error">${escapeHTML(res ? res.message : 'Failed to load wishlist from server. Please try again.')}</div>`;
+        if (emptyView) emptyView.classList.add('hidden');
+        return;
+    }
+
+    if (res.wishlist.items.length === 0) {
         container.innerHTML = '';
         if (emptyView) emptyView.classList.remove('hidden');
         updateHeaderWishlistCount();
@@ -51,7 +57,7 @@ async function initWishlistPage() {
             ${p.discount > 0 ? `<div class="product-badge">${p.discount}% OFF</div>` : ''}
             <div class="product-image-box">
                 <a href="product-details.html?id=${p.product_id}">
-                    <img src="${escapeHTML(p.image)}" alt="${escapeHTML(p.product_name)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/250x200?text=Product';">
+                    <img src="${safeImageUrl(p.image)}" alt="${escapeHTML(p.product_name)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/250x200?text=Product';">
                 </a>
             </div>
             <div class="product-info">

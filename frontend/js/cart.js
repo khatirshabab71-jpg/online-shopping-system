@@ -111,7 +111,21 @@ async function initCartPage() {
 
     const res = await apiFetch('/cart');
 
-    if (!res || !res.success || !res.cart || res.cart.items.length === 0) {
+    if (!res || !res.success || !res.cart) {
+        if (cartLayout) cartLayout.classList.add('hidden');
+        if (emptyCartView) {
+            emptyCartView.classList.remove('hidden');
+            emptyCartView.innerHTML = `
+                <div class="empty-icon">⚠️</div>
+                <h2>Could Not Load Cart</h2>
+                <p>${escapeHTML(res ? res.message : 'Server or database error. Please try again shortly.')}</p>
+                <a href="cart.html" class="btn-primary">Retry</a>
+            `;
+        }
+        return;
+    }
+
+    if (res.cart.items.length === 0) {
         if (cartLayout) cartLayout.classList.add('hidden');
         if (emptyCartView) {
             emptyCartView.classList.remove('hidden');
@@ -136,7 +150,7 @@ async function initCartPage() {
         const row = document.createElement('tr');
         row.innerHTML = `
             <td class="product-cell">
-                <img src="${escapeHTML(item.image)}" alt="${escapeHTML(item.name)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/80?text=Product';">
+                <img src="${safeImageUrl(item.image)}" alt="${escapeHTML(item.name)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/80?text=Product';">
                 <div class="product-cell-info">
                     <a href="product-details.html?id=${item.product_id}" class="product-name">${escapeHTML(item.name)}</a>
                     <span class="product-category-sm">In Stock: ${item.stock}</span>

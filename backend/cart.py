@@ -57,18 +57,29 @@ def get_user_cart(user_id: int):
         'item_count': sum(i['quantity'] for i in items)
     }
 
+def _parse_positive_int(value):
+    """Strictly parses a positive integer, rejecting booleans and floats."""
+    if isinstance(value, bool) or isinstance(value, float):
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s.isdigit():
+            return None
+        val = int(s)
+    elif isinstance(value, int):
+        val = value
+    else:
+        return None
+    return val if val > 0 else None
+
 def add_to_cart(user_id: int, data: dict):
     """
     Adds a product to user's cart with server-side quantity and stock validation.
     """
-    try:
-        product_id = int(data.get('product_id'))
-        quantity = int(data.get('quantity', 1))
-    except (ValueError, TypeError):
-        return {'success': False, 'message': 'Invalid product or quantity input.'}
-
-    if quantity <= 0:
-        return {'success': False, 'message': 'Quantity must be a positive whole number.'}
+    product_id = _parse_positive_int(data.get('product_id'))
+    quantity = _parse_positive_int(data.get('quantity', 1))
+    if product_id is None or quantity is None:
+        return {'success': False, 'message': 'Product ID and quantity must be positive whole numbers.'}
 
     product = get_product_by_id(product_id)
     if not product or product.get('is_active') == 0:
@@ -108,14 +119,22 @@ def update_cart_quantity(user_id: int, data: dict):
     """
     Updates the quantity of an item in the user's cart with stock validation.
     """
+    product_id = _parse_positive_int(data.get('product_id'))
+    if product_id is None:
+        return {'success': False, 'message': 'Invalid product ID.'}
+
+    raw_qty = data.get('quantity', 1)
+    if isinstance(raw_qty, bool) or isinstance(raw_qty, float):
+        return {'success': False, 'message': 'Quantity must be a whole number.'}
     try:
-        product_id = int(data.get('product_id'))
-        quantity = int(data.get('quantity', 1))
+        quantity = int(raw_qty) if not isinstance(raw_qty, str) or raw_qty.strip().lstrip('-').isdigit() else None
     except (ValueError, TypeError):
-        return {'success': False, 'message': 'Invalid product or quantity input.'}
+        quantity = None
+    if quantity is None:
+        return {'success': False, 'message': 'Quantity must be a whole number.'}
 
     if quantity <= 0:
-        return remove_from_cart(user_id, data)
+        return remove_from_cart(user_id, {'product_id': product_id})
 
     product = get_product_by_id(product_id)
     if not product:

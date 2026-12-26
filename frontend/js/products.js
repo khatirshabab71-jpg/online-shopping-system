@@ -110,7 +110,15 @@ async function initProductsCatalogPage() {
         const noProductsFound = document.getElementById('noProductsFound');
         const countInfo = document.getElementById('productCountInfo');
 
-        if (!res || !res.success || !res.products || res.products.length === 0) {
+        if (!res || !res.success || !res.products) {
+            productsGrid.innerHTML = `<div class="alert-message error" style="grid-column: 1 / -1;">${escapeHTML(res ? res.message : 'Failed to load products from server. Please try again.')}</div>`;
+            if (noProductsFound) noProductsFound.classList.add('hidden');
+            if (countInfo) countInfo.textContent = 'Error loading products';
+            if (paginationContainer) paginationContainer.innerHTML = '';
+            return;
+        }
+
+        if (res.products.length === 0) {
             productsGrid.innerHTML = '';
             if (noProductsFound) noProductsFound.classList.remove('hidden');
             if (countInfo) countInfo.textContent = 'Showing 0 products';
@@ -218,7 +226,7 @@ async function initProductDetailsPage() {
         <div class="product-details-wrapper">
             <div class="product-gallery">
                 <div class="main-image-box">
-                    <img id="detailMainImage" src="${escapeHTML(product.image)}" alt="${escapeHTML(product.product_name)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/450x350?text=Product';">
+                    <img id="detailMainImage" src="${safeImageUrl(product.image)}" alt="${escapeHTML(product.product_name)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/450x350?text=Product';">
                     ${hasDiscount ? `<span class="product-badge badge-details">${product.discount}% OFF</span>` : ''}
                 </div>
             </div>
@@ -481,7 +489,7 @@ function renderProductCards(container, productsList) {
             ${hasDiscount ? `<div class="product-badge">${p.discount}% OFF</div>` : ''}
             <div class="product-image-box">
                 <a href="product-details.html?id=${pId}">
-                    <img src="${escapeHTML(p.image)}" alt="${escapeHTML(pName)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/250x200?text=Product';">
+                    <img src="${safeImageUrl(p.image)}" alt="${escapeHTML(pName)}" onerror="this.onerror=null; this.src='https://via.placeholder.com/250x200?text=Product';">
                 </a>
                 <button class="btn-card-wishlist" data-id="${pId}" title="Save to Wishlist" style="position:absolute; top:8px; right:8px; background:rgba(255,255,255,0.85); border:none; border-radius:50%; width:32px; height:32px; font-size:16px; cursor:pointer; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 4px rgba(0,0,0,0.1);">
                     ❤️

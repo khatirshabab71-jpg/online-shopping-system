@@ -167,5 +167,91 @@ class ShopNowSecurityAndLogicTests(unittest.TestCase):
         self.assertFalse(res_weak['success'])
         self.assertIn('at least 8 characters', res_weak['message'])
 
+    def test_session_tokens_are_hashed_and_role_scoped(self):
+        """Verify create_session stores SHA-256 hash and revoke_all_user_sessions filters by role."""
+        from unittest.mock import patch
+        with patch.object(auth, 'execute_query', return_value=True) as mock_q:
+            raw_token = auth.create_session(7, role='customer', ip_address='1.2.3.4', user_agent='UA')
+            self.assertIsNotNone(raw_token)
+            stored_params = mock_q.call_args.args[1]
+            self.assertNotEqual(stored_params[0], raw_token, "Raw token must not be stored in DB")
+            self.assertEqual(stored_params[0], hashlib.sha256(raw_token.encode('utf-8')).hexdigest())
+
+            auth.revoke_all_user_sessions(7, role='customer')
+            revoke_sql, revoke_params = mock_q.call_args.args[0], mock_q.call_args.args[1]
+            self.assertIn('AND role = %s', revoke_sql)
+            self.assertEqual(revoke_params, (7, 'customer'))
+
+    def test_password_reset_uses_minutes_and_resend_cooldown(self):
+        """Verify password reset uses 30-min expiry and resend verification enforces cooldown."""
+        from unittest.mock import patch
+        with patch.object(auth, 'execute_query', return_value={'user_id': 1, 'name': 'A', 'email': 'a@b.com'}), \
+             patch.object(auth, '_generate_account_token', return_value='tok') as mock_gen, \
+             patch.object(auth.email_service, 'send_password_reset_email'):
+            res = auth.request_password_reset('a@b.com')
+            self.assertTrue(res['success'])
+            self.assertEqual(mock_gen.call_args.kwargs.get('minutes_valid'), config.PASSWORD_RESET_MINUTES)
+
+        recent_time = datetime.datetime.now() - datetime.timedelta(seconds=10)
+        with patch.object(auth, 'execute_query', side_effect=[
+            {'name': 'A', 'email': 'a@b.com', 'is_verified': 0},
+            {'created_at': recent_time}
+        ]):
+            res = auth.resend_verification_email(1)
+            self.assertFalse(res['success'])
+            self.assertIn('wait', res['message'].lower())
+
+    def test_strict_positive_int_and_safe_image_url(self):
+        """Verify cart rejects bool/float/zero/negative quantities and admin rejects unsafe image URLs."""
+        import cart
+        import admin
+        for bad_qty in (0, -3, 1.5, True, False, '2.5', 'abc'):
+            self.assertIsNone(cart._parse_positive_int(bad_qty), f"Should reject {bad_qty!r}")
+        self.assertEqual(cart._parse_positive_int(3), 3)
+        self.assertEqual(cart._parse_positive_int('4'), 4)
+
+        self.assertTrue(admin._is_safe_image_url('images/phone.jpg'))
+        self.assertTrue(admin._is_safe_image_url('https://cdn.example.com/item.png'))
+        self.assertFalse(admin._is_safe_image_url('javascript:alert(1)'))
+        self.assertFalse(admin._is_safe_image_url('data:image/svg+xml,<svg onload=alert(1)>'))
+        self.assertFalse(admin._is_safe_image_url('images/../secret.txt'))
+
+    def test_admin_product_bounds_and_order_transitions(self):
+        """Verify product validation bounds and strict order status transitions."""
+        import admin
+        res_bad_discount = admin.add_product({
+            'productName': 'Test', 'price': 10, 'stock': 5, 'discount': 150, 'image': 'images/phone.jpg'
+        })
+        self.assertFalse(res_bad_discount['success'])
+        res_bad_img = admin.add_product({
+            'productName': 'Test', 'price': 10, 'stock': 5, 'discount': 0, 'image': 'javascript:alert(1)'
+        })
+        self.assertFalse(res_bad_img['success'])
+
+        self.assertNotIn('Pending', admin.ALLOWED_ORDER_TRANSITIONS['Delivered'])
+        self.assertNotIn('Shipped', admin.ALLOWED_ORDER_TRANSITIONS['Cancelled'])
+        self.assertIn('Cancelled', admin.ALLOWED_ORDER_TRANSITIONS['Pending'])
+
+    def test_email_html_escaping_prevents_injection(self):
+        """Verify user-supplied values in HTML email templates are escaped."""
+        from unittest.mock import patch
+        with patch.object(email_service, 'send_email_async') as mock_send:
+            email_service.send_order_placed_email(
+                'x@example.com', '<script>alert(1)</script>', 99, 50.00,
+                '<img src=x onerror=alert(2)>',
+                [{'product_name': '<b>Item</b>', 'quantity': 1, 'price': 50.00}]
+            )
+            html_body = mock_send.call_args.args[2]
+            self.assertNotIn('<script>', html_body)
+            self.assertIn('&lt;script&gt;', html_body)
+            self.assertNotIn('<b>Item</b>', html_body)
+            self.assertIn('&lt;b&gt;Item&lt;/b&gt;', html_body)
+
+    def test_decimal_money_helper(self):
+        """Verify Decimal rounding avoids floating-point drift."""
+        import orders
+        self.assertEqual(orders._to_money('19.995'), decimal.Decimal('20.00'))
+        self.assertEqual(orders._to_money(0.1) + orders._to_money(0.2), decimal.Decimal('0.30'))
+
 if __name__ == '__main__':
     unittest.main()

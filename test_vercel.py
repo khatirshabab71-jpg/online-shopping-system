@@ -61,6 +61,27 @@ class VercelTests(unittest.TestCase):
         with patch.object(email_service, 'IS_VERCEL', True), patch.object(email_service, '_send_smtp_worker') as send, patch.object(email_service.threading, 'Thread') as thread:
             email_service.send_email_async('test@example.com', 'Test', '<p>Test</p>', 'Test')
             send.assert_called_once(); thread.assert_not_called()
+    def test_admin_session_blocked_from_customer_cart(self):
+        import auth
+        with patch.object(auth, 'get_session', return_value={'user_id': 1, 'role': 'admin'}):
+            c = HTTPConnection('127.0.0.1', self.httpd.server_port)
+            c.request('GET', '/api/cart', headers={'Authorization': 'Bearer fakeadmintoken'})
+            resp = c.getresponse(); resp.read(); c.close()
+            self.assertEqual(resp.status, 403)
+    def test_db_failure_returns_500_not_empty_orders(self):
+        import auth, orders
+        with patch.object(auth, 'get_session', return_value={'user_id': 1, 'role': 'customer'}), \
+             patch.object(orders, 'get_user_orders', return_value=None):
+            c = HTTPConnection('127.0.0.1', self.httpd.server_port)
+            c.request('GET', '/api/orders', headers={'Authorization': 'Bearer fakecusttoken'})
+            resp = c.getresponse(); body = json.loads(resp.read()); c.close()
+            self.assertEqual(resp.status, 500)
+            self.assertFalse(body['success'])
+    def test_path_traversal_encoded_blocked(self):
+        c = HTTPConnection('127.0.0.1', self.httpd.server_port)
+        c.request('GET', '/%2e%2e/backend/config.py')
+        resp = c.getresponse(); resp.read(); c.close()
+        self.assertIn(resp.status, (403, 404))
 
 if __name__ == '__main__':
     unittest.main()
