@@ -305,6 +305,72 @@ async function initAdminProductsPage() {
     });
 
     renderAdminProductsTable();
+    initAdminCategoriesSection();
+}
+
+/**
+ * Admin Category Management (Create & Rename Categories in MySQL)
+ */
+async function initAdminCategoriesSection() {
+    const tbody = document.getElementById('adminCategoriesTableBody');
+    const form = document.getElementById('adminCategoryForm');
+    if (!tbody || !form) return;
+
+    async function loadCategories() {
+        const res = await apiFetch('/categories', 'GET');
+        if (!res || !res.success || !res.categories) {
+            tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; padding:16px;" class="error-text">Failed to load categories from database.</td></tr>';
+            return;
+        }
+        const select = document.getElementById('productCategorySelect');
+        if (select) {
+            select.innerHTML = res.categories.map(c => `<option value="${c.category_id}">${escapeHTML(c.category_name)}</option>`).join('');
+        }
+        if (res.categories.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; padding:16px;">No categories yet. Add your first category above.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = res.categories.map(c => `
+            <tr>
+                <td>#${c.category_id}</td>
+                <td><strong>${escapeHTML(c.category_name)}</strong></td>
+                <td><button type="button" class="btn-sm btn-secondary edit-category-btn" data-id="${c.category_id}" data-name="${escapeHTML(c.category_name)}">Rename</button></td>
+            </tr>
+        `).join('');
+
+        tbody.querySelectorAll('.edit-category-btn').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const id = parseInt(btn.getAttribute('data-id'));
+                const oldName = btn.getAttribute('data-name') || '';
+                const newName = prompt('Enter new category name:', oldName);
+                if (!newName || newName.trim() === oldName) return;
+                const upd = await apiFetch('/admin/category/update', 'POST', { category_id: id, category_name: newName.trim() }, true);
+                if (upd && upd.success) {
+                    showAlert('categoryAdminAlert', upd.message || 'Category updated.', 'success');
+                    loadCategories();
+                } else {
+                    showAlert('categoryAdminAlert', upd ? upd.message : 'Failed to update category.', 'error');
+                }
+            });
+        });
+    }
+
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const input = document.getElementById('newCategoryName');
+        const name = input ? input.value.trim() : '';
+        if (!name) return;
+        const addRes = await apiFetch('/admin/category/add', 'POST', { category_name: name }, true);
+        if (addRes && addRes.success) {
+            if (input) input.value = '';
+            showAlert('categoryAdminAlert', addRes.message || 'Category added.', 'success');
+            loadCategories();
+        } else {
+            showAlert('categoryAdminAlert', addRes ? addRes.message : 'Failed to add category.', 'error');
+        }
+    });
+
+    loadCategories();
 }
 
 /**
@@ -375,7 +441,7 @@ async function initAdminOrdersPage() {
     let loadedOrders = [];
 
     async function renderOrdersTable() {
-        adminOrdersTableBody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding: 20px;">Loading orders from MySQL...</td></tr>';
+        adminOrdersTableBody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding: 20px;">Loading orders from MySQL...</td></tr>';
 
         const statusVal = orderStatusFilter ? orderStatusFilter.value : 'all';
         const searchVal = orderSearchInput ? orderSearchInput.value.trim() : '';
@@ -387,7 +453,7 @@ async function initAdminOrdersPage() {
         const res = await apiFetch(`/admin/orders?${params.toString()}`, 'GET', null, true);
 
         if (!res || !res.success || !res.orders) {
-            adminOrdersTableBody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding: 20px;" class="error-text">Failed to load orders from database.</td></tr>';
+            adminOrdersTableBody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding: 20px;" class="error-text">Failed to load orders from database.</td></tr>';
             return;
         }
 
@@ -395,12 +461,13 @@ async function initAdminOrdersPage() {
         adminOrdersTableBody.innerHTML = '';
 
         if (loadedOrders.length === 0) {
-            adminOrdersTableBody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding: 20px;">No matching customer orders found.</td></tr>';
+            adminOrdersTableBody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding: 20px;">No matching customer orders found.</td></tr>';
             return;
         }
 
         loadedOrders.forEach(o => {
             const statusClass = 'status-' + (o.order_status || 'pending').toLowerCase();
+            const payStatus = o.payment_status || 'Unpaid';
             const tr = document.createElement('tr');
 
             tr.innerHTML = `
@@ -409,6 +476,13 @@ async function initAdminOrdersPage() {
                 <td>${(o.order_date || '').substring(0, 19)}</td>
                 <td>${formatCurrency(o.total_amount)}</td>
                 <td>${escapeHTML(o.payment_method)}</td>
+                <td>
+                    <select class="status-select-inline payment-status-select" data-id="${o.order_id}">
+                        <option value="Unpaid" ${payStatus === 'Unpaid' ? 'selected' : ''}>Unpaid</option>
+                        <option value="Paid" ${payStatus === 'Paid' ? 'selected' : ''}>Paid</option>
+                        <option value="Refunded" ${payStatus === 'Refunded' ? 'selected' : ''}>Refunded</option>
+                    </select>
+                </td>
                 <td><span class="badge-status ${statusClass}">${escapeHTML(o.order_status)}</span></td>
                 <td>
                     <select class="status-select-inline" data-id="${o.order_id}">
@@ -427,8 +501,26 @@ async function initAdminOrdersPage() {
             adminOrdersTableBody.appendChild(tr);
         });
 
+        // Inline Payment Status Listener
+        adminOrdersTableBody.querySelectorAll('.payment-status-select').forEach(select => {
+            select.addEventListener('change', async (e) => {
+                const orderId = parseInt(e.target.getAttribute('data-id'));
+                const paymentStatus = e.target.value;
+                const payRes = await apiFetch('/admin/order/payment-status', 'POST', {
+                    order_id: orderId,
+                    payment_status: paymentStatus
+                }, true);
+                if (payRes && payRes.success) {
+                    showAlert('orderAdminAlert', payRes.message || `Payment status updated to ${paymentStatus}.`, 'success');
+                } else {
+                    alert(payRes ? payRes.message : 'Failed to update payment status.');
+                    renderOrdersTable();
+                }
+            });
+        });
+
         // Inline Status Selector Change Listener
-        adminOrdersTableBody.querySelectorAll('.status-select-inline').forEach(select => {
+        adminOrdersTableBody.querySelectorAll('.status-select-inline:not(.payment-status-select)').forEach(select => {
             select.addEventListener('change', async (e) => {
                 const orderId = e.target.getAttribute('data-id');
                 const newStatus = e.target.value;

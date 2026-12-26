@@ -263,6 +263,7 @@ img {
     align-items: center;
     gap: 28px;
     overflow-x: auto;
+    overflow-y: hidden;
     padding: 12px 0;
     white-space: nowrap;
 }
@@ -282,7 +283,7 @@ img {
 .nav-links a.active::after {
     content: '';
     position: absolute;
-    bottom: -12px;
+    bottom: 0;
     left: 0;
     right: 0;
     height: 3px;
