@@ -175,4 +175,62 @@
         flex-direction: column;
         gap: 8px;
     }
+
+    .nav-links {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+
+    .header-actions {
+        flex-wrap: wrap;
+        gap: 10px;
+    }
+
+    .card-header-bar, .filter-controls-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+    }
+
+    .modal-card {
+        padding: 18px;
+    }
+}
+
+/* --------------------------------------------------------------------------
+   4. EXTRA-SMALL MOBILE SCREENS (Max-width: 375px / 320px)
+   -------------------------------------------------------------------------- */
+@media screen and (max-width: 375px) {
+    .container {
+        padding-left: 12px;
+        padding-right: 12px;
+    }
+
+    .hero-text h1 {
+        font-size: 1.6rem;
+    }
+
+    .categories-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .btn-primary, .btn-secondary, .btn-success, .btn-large {
+        width: 100%;
+        text-align: center;
+    }
+
+    .search-form {
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .search-form button {
+        width: 100%;
+    }
+
+    .cart-table, .receipt-table {
+        display: block;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+    }
 }

@@ -65,13 +65,15 @@ CREATE TABLE login_attempts (
 -- Table 6: categories (Stores product category classifications)
 CREATE TABLE categories (
     category_id INT AUTO_INCREMENT PRIMARY KEY,
-    category_name VARCHAR(100) NOT NULL UNIQUE
+    category_name VARCHAR(100) NOT NULL UNIQUE,
+    slug VARCHAR(120) NULL UNIQUE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Table 7: products (Stores inventory items available for purchase)
 CREATE TABLE products (
     product_id INT AUTO_INCREMENT PRIMARY KEY,
     category_id INT NOT NULL,
+    sku VARCHAR(64) NULL UNIQUE,
     product_name VARCHAR(150) NOT NULL,
     description TEXT NOT NULL,
     price DECIMAL(10, 2) NOT NULL CHECK (price >= 0),
@@ -125,12 +127,18 @@ CREATE TABLE reviews (
     INDEX idx_rev_prod (product_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- Table 11: orders (Stores customer order invoices)
+-- Table 11: orders (Stores customer order invoices & contact/amount snapshots)
 CREATE TABLE orders (
     order_id INT AUTO_INCREMENT PRIMARY KEY,
     user_id INT NOT NULL,
+    customer_name VARCHAR(100) NULL,
+    customer_email VARCHAR(100) NULL,
+    customer_phone VARCHAR(20) NULL,
+    subtotal DECIMAL(10, 2) NULL,
+    shipping_fee DECIMAL(10, 2) NULL,
     total_amount DECIMAL(10, 2) NOT NULL CHECK (total_amount >= 0),
     payment_method VARCHAR(50) NOT NULL,
+    payment_status ENUM('Unpaid', 'Paid', 'Refunded') DEFAULT 'Unpaid',
     shipping_address TEXT NOT NULL,
     order_status ENUM('Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled') DEFAULT 'Pending',
     order_date DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -139,13 +147,18 @@ CREATE TABLE orders (
     INDEX idx_ord_status (order_status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- Table 12: order_items (Stores individual line items within an order; preserves history with ON DELETE RESTRICT)
+-- Table 12: order_items (Stores individual line items with immutable snapshots; ON DELETE RESTRICT)
 CREATE TABLE order_items (
     order_item_id INT AUTO_INCREMENT PRIMARY KEY,
     order_id INT NOT NULL,
     product_id INT NOT NULL,
+    product_name VARCHAR(150) NULL,
+    product_sku VARCHAR(64) NULL,
+    original_price DECIMAL(10, 2) NULL,
+    discount INT DEFAULT 0,
     quantity INT NOT NULL CHECK (quantity > 0),
     price DECIMAL(10, 2) NOT NULL CHECK (price >= 0),
+    line_total DECIMAL(10, 2) NULL,
     FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE ON UPDATE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     INDEX idx_oi_order (order_id)
@@ -161,6 +174,54 @@ CREATE TABLE order_status_history (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE,
     INDEX idx_osh_order (order_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Table 14: checkout_requests (Idempotency keys to prevent duplicate orders)
+CREATE TABLE checkout_requests (
+    request_id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    idempotency_key VARCHAR(64) NOT NULL,
+    request_fingerprint VARCHAR(64) NOT NULL,
+    order_id INT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+    FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE,
+    CONSTRAINT unique_user_checkout_key UNIQUE (user_id, idempotency_key),
+    INDEX idx_cr_order (order_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Table 15: email_outbox (Reliable email delivery queue with deduplication & retries)
+CREATE TABLE email_outbox (
+    outbox_id INT AUTO_INCREMENT PRIMARY KEY,
+    email_type VARCHAR(50) NOT NULL,
+    recipient_email VARCHAR(150) NOT NULL,
+    subject VARCHAR(255) NOT NULL,
+    body_text TEXT NOT NULL,
+    body_html MEDIUMTEXT NOT NULL,
+    dedup_key VARCHAR(120) NULL UNIQUE,
+    status ENUM('pending', 'sent', 'failed') DEFAULT 'pending',
+    attempts INT DEFAULT 0,
+    max_attempts INT DEFAULT 5,
+    last_error VARCHAR(255) NULL,
+    next_retry_at DATETIME NULL,
+    sent_at DATETIME NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_outbox_status_retry (status, next_retry_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Table 16: admin_audit_log (Tracks admin actions without secrets or tokens)
+CREATE TABLE admin_audit_log (
+    audit_id INT AUTO_INCREMENT PRIMARY KEY,
+    admin_id INT NULL,
+    admin_username VARCHAR(50) NOT NULL,
+    action VARCHAR(80) NOT NULL,
+    target_type VARCHAR(50) NOT NULL,
+    target_id VARCHAR(64) NULL,
+    details VARCHAR(255) NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_audit_admin (admin_id),
+    INDEX idx_audit_target (target_type, target_id),
+    INDEX idx_audit_created (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ============================================================================

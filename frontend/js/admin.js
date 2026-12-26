@@ -96,7 +96,7 @@ async function initAdminDashboard() {
     if (res && res.success && res.metrics) {
         const m = res.metrics;
         statTotalProducts.textContent = m.total_products;
-        
+
         const uEl = document.getElementById('statTotalUsers');
         const oEl = document.getElementById('statTotalOrders');
         const sEl = document.getElementById('statTotalSales');
@@ -167,10 +167,26 @@ async function initAdminProductsPage() {
                 <td>★ ${p.rating}</td>
                 <td class="table-actions-cell">
                     <button class="btn-sm btn-secondary edit-product-btn" data-id="${p.product_id}">Edit</button>
-                    ${isActive ? `<button class="btn-sm btn-danger-outline delete-product-btn" data-id="${p.product_id}" title="Deactivates product without affecting previous orders">Deactivate</button>` : '<span style="font-size:0.8rem; color:var(--text-muted);">Inactive</span>'}
+                    ${isActive
+                    ? `<button class="btn-sm btn-danger-outline delete-product-btn" data-id="${p.product_id}" title="Deactivates product without affecting previous orders">Archive</button>`
+                    : `<button class="btn-sm btn-primary restore-product-btn" data-id="${p.product_id}" title="Restore product to active catalog">Restore</button>`}
                 </td>
             `;
             adminProductsTableBody.appendChild(tr);
+        });
+
+        // Restore Button Listeners
+        adminProductsTableBody.querySelectorAll('.restore-product-btn').forEach(btn => {
+            btn.addEventListener('click', async (e) => {
+                const id = parseInt(e.target.getAttribute('data-id'));
+                const res = await apiFetch('/admin/product/restore', 'POST', { product_id: id }, true);
+                if (res && res.success) {
+                    showAlert('productAdminAlert', res.message || 'Product restored to active catalog.', 'success');
+                    renderAdminProductsTable(searchInput ? searchInput.value : '');
+                } else {
+                    showAlert('productAdminAlert', res ? res.message : 'Failed to restore product.', 'error');
+                }
+            });
         });
 
         // Edit Button Listeners
@@ -560,8 +576,8 @@ async function initAdminReviewsPage() {
 
         res.reviews.forEach(r => {
             const tr = document.createElement('tr');
-            const verifiedBadge = r.is_verified_purchase 
-                ? '<span style="color:#059669; font-weight:600; font-size:0.8rem;">✓ Verified</span>' 
+            const verifiedBadge = r.is_verified_purchase
+                ? '<span style="color:#059669; font-weight:600; font-size:0.8rem;">✓ Verified</span>'
                 : '<span style="color:#9ca3af; font-size:0.8rem;">Standard</span>';
             const stars = '★'.repeat(r.rating) + '☆'.repeat(Math.max(0, 5 - r.rating));
 

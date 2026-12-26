@@ -47,8 +47,8 @@ class ShopNowSecurityAndLogicTests(unittest.TestCase):
         self.assertTrue(auth.verify_password("123456", legacy_sha), "Legacy salted SHA-256 must verify")
         self.assertFalse(auth.verify_password("wrong", legacy_sha), "Wrong password must fail")
 
-        # Plaintext seed admin123
-        self.assertTrue(auth.verify_password("admin123", "admin123"), "Plaintext seed admin123 must verify for auto-upgrade")
+        # Legacy plaintext fallback must be rejected (no plaintext passwords accepted)
+        self.assertFalse(auth.verify_password("admin123", "admin123"), "Plaintext password comparison must be rejected")
 
     def test_password_strength_validator(self):
         """Verify OWASP strong password requirements enforcement."""
@@ -252,6 +252,68 @@ class ShopNowSecurityAndLogicTests(unittest.TestCase):
         import orders
         self.assertEqual(orders._to_money('19.995'), decimal.Decimal('20.00'))
         self.assertEqual(orders._to_money(0.1) + orders._to_money(0.2), decimal.Decimal('0.30'))
+
+    def test_checkout_idempotency_key_and_duplicate_return(self):
+        """Verify invalid checkout keys are rejected and duplicate keys return the existing order."""
+        import orders
+        from unittest.mock import patch, MagicMock
+        bad = orders.create_order(1, {'address': '123 Main St', 'idempotencyKey': 'bad'})
+        self.assertFalse(bad['success'])
+        self.assertIn('key', bad['message'].lower())
+
+        fake_conn = MagicMock()
+        fake_cur = fake_conn.cursor.return_value
+        fake_cur.fetchone.return_value = {
+            'order_id': 77,
+            'subtotal': decimal.Decimal('100.00'),
+            'shipping_fee': decimal.Decimal('15.00'),
+            'total_amount': decimal.Decimal('115.00')
+        }
+        with patch.object(orders, 'get_db_connection', return_value=fake_conn):
+            res = orders.create_order(1, {'address': '123 Main St', 'idempotencyKey': 'valid_key_123456'})
+            self.assertTrue(res['success'])
+            self.assertTrue(res.get('duplicate'))
+            self.assertEqual(res['order_id'], 77)
+            self.assertEqual(res['total_amount'], 115.00)
+
+    def test_admin_payment_status_and_category_validation(self):
+        """Verify separate payment status validation and category slugification."""
+        import admin
+        from unittest.mock import patch
+        self.assertFalse(admin.update_payment_status(1, 'InvalidStatus')['success'])
+        self.assertEqual(admin._slugify('Home & Kitchen!'), 'home-kitchen')
+        with patch.object(admin, 'execute_query', return_value=12), \
+             patch.object(admin, 'log_admin_action') as mock_log:
+            res = admin.add_category({'categoryName': 'Smart Home'}, admin_id=1, admin_username='owner')
+            self.assertTrue(res['success'])
+            self.assertEqual(res['slug'], 'smart-home')
+            mock_log.assert_called_once()
+
+    def test_register_and_reset_rate_limiting(self):
+        """Verify generic action rate limiter blocks repeated register/reset requests."""
+        test_ip = '10.0.0.77'
+        target = 'flood@example.com'
+        for _ in range(5):
+            auth.record_login_attempt(f"reset:{target}", test_ip, success=True)
+        allowed, msg = auth.check_action_rate_limit('reset', target, test_ip, max_attempts=5, window_minutes=15)
+        self.assertFalse(allowed)
+        self.assertIn('Too many requests', msg)
+
+    def test_email_outbox_duplicate_skip_and_no_false_sent(self):
+        """Verify duplicate dedup_key skips resend and failed SMTP never marks sent."""
+        from unittest.mock import patch
+        with patch.object(email_service, '_record_outbox_row', return_value='duplicate'), \
+             patch.object(email_service, '_send_smtp_now') as mock_smtp:
+            email_service._send_smtp_worker('a@b.com', 'Subj', '<p>Hi</p>', 'Hi', email_type='welcome', dedup_key='welcome:a@b.com')
+            mock_smtp.assert_not_called()
+
+        with patch.object(email_service, '_record_outbox_row', return_value=42), \
+             patch.object(email_service, 'SMTP_HOST', 'smtp.example.com'), \
+             patch.object(email_service, 'SMTP_USER', 'user'), \
+             patch.object(email_service, '_send_smtp_now', return_value=(False, 'SMTPException')), \
+             patch.object(email_service, '_update_outbox_result') as mock_upd:
+            email_service._send_smtp_worker('a@b.com', 'Subj', '<p>Hi</p>', 'Hi', email_type='order_placed', dedup_key='order_placed:9')
+            mock_upd.assert_called_once_with(42, sent=False, error_msg='SMTPException')
 
 if __name__ == '__main__':
     unittest.main()

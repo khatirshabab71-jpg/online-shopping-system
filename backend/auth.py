@@ -58,15 +58,11 @@ def verify_password(plain_password: str, stored_hash: str) -> bool:
             except Exception:
                 return False
 
-    # 2. Legacy seed SHA-256 format
+    # 2. Legacy seed SHA-256 format (for auto-upgrade migration on login)
     legacy_salt = "ShopNowUniversityProject2026"
-    if hashlib.sha256((plain_password + legacy_salt).encode('utf-8')).hexdigest() == stored_hash:
+    if hmac.compare_digest(hashlib.sha256((plain_password + legacy_salt).encode('utf-8')).hexdigest(), stored_hash):
         return True
-    if hashlib.sha256(plain_password.encode('utf-8')).hexdigest() == stored_hash:
-        return True
-
-    # 3. Plaintext seed match
-    if plain_password == stored_hash:
+    if hmac.compare_digest(hashlib.sha256(plain_password.encode('utf-8')).hexdigest(), stored_hash):
         return True
 
     return False
@@ -296,6 +292,35 @@ def _consume_account_token(raw_token: str, token_type: str):
 # USER REGISTRATION, LOGIN & VERIFICATION
 # ----------------------------------------------------------------------
 
+def check_action_rate_limit(action: str, identifier: str, ip_address: str, max_attempts: int = 5, window_minutes: int = 15) -> tuple[bool, str]:
+    """
+    Generic shared backend rate limiter for sensitive actions (register, password reset, login).
+    Reuses the login_attempts table with action-prefixed identifiers plus in-memory fallback.
+    """
+    key = f"{action}:{(identifier or '').strip().lower()}"
+    cutoff = datetime.now() - timedelta(minutes=window_minutes)
+    cutoff_str = cutoff.strftime('%Y-%m-%d %H:%M:%S')
+
+    res = execute_query(
+        """SELECT COUNT(*) as attempt_count FROM login_attempts
+           WHERE (identifier = %s OR (ip_address = %s AND identifier LIKE %s))
+             AND attempt_time > %s""",
+        (key, ip_address or '127.0.0.1', f"{action}:%", cutoff_str),
+        fetchone=True
+    )
+    if res and res.get('attempt_count', 0) >= max_attempts:
+        return False, f"Too many requests. Please wait {window_minutes} minutes before trying again."
+
+    recent_mem = [
+        a for a in _IN_MEMORY_LOGIN_ATTEMPTS
+        if (a['identifier'] == key or (a['ip_address'] == (ip_address or '127.0.0.1') and str(a['identifier']).startswith(f"{action}:")))
+           and a['time'] > cutoff
+    ]
+    if len(recent_mem) >= max_attempts:
+        return False, f"Too many requests. Please wait {window_minutes} minutes before trying again."
+
+    return True, ""
+
 def register_user(data: dict, ip_address: str = None, user_agent: str = None):
     """
     Registers a new customer account directly in MySQL.
@@ -312,6 +337,11 @@ def register_user(data: dict, ip_address: str = None, user_agent: str = None):
 
     if not validate_email(email):
         return {'success': False, 'message': 'Invalid email address format.'}
+
+    allowed, rate_msg = check_action_rate_limit('register', email, ip_address or '127.0.0.1', max_attempts=10, window_minutes=15)
+    if not allowed:
+        return {'success': False, 'message': rate_msg}
+    record_login_attempt(f"register:{email}", ip_address or '127.0.0.1', success=True)
 
     is_strong, err_msg = validate_password_strength(password)
     if not is_strong:
@@ -488,6 +518,11 @@ def request_password_reset(email: str, ip_address: str = '127.0.0.1'):
     email = email.strip().lower()
     if not validate_email(email):
         return {'success': False, 'message': 'Please enter a valid email address.'}
+
+    allowed, rate_msg = check_action_rate_limit('reset', email, ip_address or '127.0.0.1', max_attempts=5, window_minutes=15)
+    if not allowed:
+        return {'success': False, 'message': rate_msg}
+    record_login_attempt(f"reset:{email}", ip_address or '127.0.0.1', success=True)
 
     user = execute_query("SELECT user_id, name, email FROM users WHERE email = %s", (email,), fetchone=True)
     if user:

@@ -26,6 +26,7 @@ class handler(ShopNowRequestHandler):
         if path == "/api/ready":
             conn = get_db_connection()
             ready = False
+            phase3_ready = False
             if conn:
                 try:
                     cursor = conn.cursor()
@@ -34,14 +35,24 @@ class handler(ShopNowRequestHandler):
                                   "cart", "orders", "order_items"):
                         cursor.execute(f"SELECT 1 FROM {table} LIMIT 1")
                         cursor.fetchall()
-                    cursor.close()
                     ready = True
+                    try:
+                        for table in ("checkout_requests", "email_outbox", "admin_audit_log"):
+                            cursor.execute(f"SELECT 1 FROM {table} LIMIT 1")
+                            cursor.fetchall()
+                        phase3_ready = True
+                    except Exception:
+                        phase3_ready = False
+                    cursor.close()
                 except Exception:
                     pass
                 finally:
                     conn.close()
-            self._send_json({"success": ready, "message": "Database ready" if ready else
-                             "Database unavailable or schema not installed"}, 200 if ready else 503)
+            self._send_json({
+                "success": ready,
+                "phase3_ready": phase3_ready,
+                "message": "Database ready" if ready else "Database unavailable or schema not installed"
+            }, 200 if ready else 503)
             return
         if not path.startswith("/api/"):
             self._send_json({"success": False, "message": "Not found"}, 404)

@@ -4,6 +4,7 @@ Backend Configuration Module (Phase 2 Production Ready)
 """
 
 import os
+import secrets
 import tempfile
 
 IS_VERCEL = os.environ.get("VERCEL") == "1"
@@ -13,8 +14,8 @@ SERVER_HOST = os.environ.get('SERVER_HOST', '0.0.0.0')
 SERVER_PORT = int(os.environ.get('SERVER_PORT', 8000))
 APP_URL = os.environ.get('APP_URL', f'http://localhost:{SERVER_PORT}')
 
-# Security & Session Settings
-SECRET_KEY = os.environ.get('SECRET_KEY', 'ShopNowSecuritySuperSecretKey2026')
+# Security & Session Settings (never hardcode a known secret in source code)
+SECRET_KEY = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
 SESSION_EXPIRY_DAYS = int(os.environ.get('SESSION_EXPIRY_DAYS', 7))
 VERIFICATION_TOKEN_HOURS = int(os.environ.get('VERIFICATION_TOKEN_HOURS', 24))
 PASSWORD_RESET_MINUTES = int(os.environ.get('PASSWORD_RESET_MINUTES', 30))

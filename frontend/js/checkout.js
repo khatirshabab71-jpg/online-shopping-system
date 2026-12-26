@@ -83,6 +83,15 @@ async function initCheckoutPage() {
     const payCOD = document.getElementById('payCOD');
     if (payCOD) payCOD.checked = true;
 
+    // Generate a unique idempotency key for this checkout attempt (reused on retries/double-clicks)
+    function createIdempotencyKey() {
+        if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+            return window.crypto.randomUUID().replace(/-/g, '');
+        }
+        return 'ck_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 12);
+    }
+    const checkoutKey = createIdempotencyKey();
+
     // 4. Handle Form Submit
     checkoutForm.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -111,7 +120,8 @@ async function initCheckoutPage() {
             address,
             city,
             postalCode,
-            paymentMethod: 'Cash on Delivery'
+            paymentMethod: 'Cash on Delivery',
+            idempotencyKey: checkoutKey
         });
 
         if (res && res.success && res.order_id) {

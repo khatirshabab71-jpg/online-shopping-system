@@ -1596,3 +1596,15 @@ img {
     font-size: 0.85rem;
     color: #64748b;
 }
+
+/* --------------------------------------------------------------------------
+   13. ACCESSIBILITY: KEYBOARD FOCUS INDICATORS
+   -------------------------------------------------------------------------- */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+    outline: 3px solid #2563eb;
+    outline-offset: 2px;
+}

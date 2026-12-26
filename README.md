@@ -224,6 +224,32 @@ server {
 }
 ```
 
+### Database Backup & Recovery
+Always back up before applying schema migrations (`database/migration_phase3.sql`):
+```powershell
+# 1. Create a compressed SQL backup (do NOT commit backups to Git)
+mysqldump -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p --single-transaction --routines --triggers <DB_NAME> > shopnow_backup.sql
+
+# 2. Restore into a clean empty test database to verify backup integrity
+mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p -e "CREATE DATABASE shopnow_restore_test CHARACTER SET utf8mb4;"
+mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p shopnow_restore_test < shopnow_backup.sql
+
+# 3. Verify row counts match the primary database
+mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p shopnow_restore_test -e "SHOW TABLES; SELECT COUNT(*) FROM orders;"
+```
+
+### Phase 3 Non-Destructive Migration
+To upgrade an existing Phase 2 database without dropping any tables or customer data:
+```powershell
+mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p <DB_NAME> < database/migration_phase3.sql
+```
+This adds `checkout_requests`, `email_outbox`, `admin_audit_log`, `categories.slug`, `products.sku`, order contact/amount/`payment_status` snapshots, and `order_items` snapshot columns.
+
+To retry any pending emails in `email_outbox` from a cron job or manually:
+```powershell
+python backend/email_service.py
+```
+
 ---
 
 ## 🎙️ 8. Three-Minute Viva Presentation Script

@@ -8,9 +8,10 @@ import os
 import html as html_lib
 import smtplib
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from database import execute_query, get_db_connection
 from config import (
     SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, 
     SMTP_USE_TLS, SMTP_FROM_EMAIL, SMTP_FROM_NAME, 
@@ -35,18 +36,13 @@ def _log_email_outbox(to_email, subject, body_summary):
     except Exception as e:
         print(f"Failed to write to email outbox log: {e}")
 
-def _send_smtp_worker(to_email, subject, html_body, text_body):
+def _send_smtp_now(to_email, subject, html_body, text_body) -> tuple[bool, str]:
     """
-    Worker function executed in a background daemon thread.
-    Safely delivers email via SMTP or writes to simulated outbox without blocking checkout.
+    Attempts real SMTP delivery and returns (success, error_message).
+    Never logs credentials or sensitive email tokens.
     """
-    # 1. Always log outbox for audit tracking
-    _log_email_outbox(to_email, subject, text_body[:300] + ("..." if len(text_body) > 300 else ""))
-
-    # 2. Check if real SMTP server is configured
     if not SMTP_HOST or not SMTP_USER:
-        print(f"[Email Service] SMTP not configured. Delivery skipped: '{subject}' -> {to_email}")
-        return
+        return False, "SMTP not configured"
 
     try:
         msg = MIMEMultipart('alternative')
@@ -54,10 +50,8 @@ def _send_smtp_worker(to_email, subject, html_body, text_body):
         msg['From'] = f"{SMTP_FROM_NAME} <{SMTP_FROM_EMAIL}>"
         msg['To'] = to_email
 
-        part1 = MIMEText(text_body, 'plain', 'utf-8')
-        part2 = MIMEText(html_body, 'html', 'utf-8')
-        msg.attach(part1)
-        msg.attach(part2)
+        msg.attach(MIMEText(text_body, 'plain', 'utf-8'))
+        msg.attach(MIMEText(html_body, 'html', 'utf-8'))
 
         server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10)
         if SMTP_USE_TLS:
@@ -67,21 +61,156 @@ def _send_smtp_worker(to_email, subject, html_body, text_body):
 
         server.sendmail(SMTP_FROM_EMAIL, [to_email], msg.as_string())
         server.quit()
-        print(f"[Email Service] Successfully delivered email to {to_email}")
+        return True, ""
     except Exception as e:
-        print(f"[Email Service Warning] Failed to deliver SMTP email to {to_email}: {e}")
+        return False, f"{type(e).__name__}"[:250]
 
-def send_email_async(to_email: str, subject: str, html_body: str, text_body: str):
+def _record_outbox_row(email_type, to_email, subject, html_body, text_body, dedup_key=None):
     """
-    Spawns a detached background thread to send email without delaying API responses.
+    Persists an email in email_outbox with deduplication.
+    Returns outbox_id if newly created, 'duplicate' if dedup_key already exists, or None if DB unavailable.
+    """
+    conn = get_db_connection()
+    if not conn:
+        return None
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT IGNORE INTO email_outbox
+               (email_type, recipient_email, subject, body_text, body_html, dedup_key, status, attempts, next_retry_at)
+               VALUES (%s, %s, %s, %s, %s, %s, 'pending', 0, NOW())""",
+            (email_type, to_email, subject[:255], text_body, html_body, dedup_key[:120] if dedup_key else None)
+        )
+        conn.commit()
+        if dedup_key and cursor.rowcount == 0:
+            cursor.close()
+            conn.close()
+            return 'duplicate'
+        outbox_id = cursor.lastrowid
+        cursor.close()
+        conn.close()
+        return outbox_id
+    except Exception:
+        try:
+            conn.rollback()
+            if cursor:
+                cursor.close()
+            conn.close()
+        except Exception:
+            pass
+        return None
+
+def _update_outbox_result(outbox_id, sent: bool, error_msg: str = ""):
+    """Updates email_outbox row accurately: marks 'sent' ONLY when delivery succeeded."""
+    if not outbox_id or outbox_id == 'duplicate':
+        return
+    if sent:
+        execute_query(
+            """UPDATE email_outbox
+               SET status = 'sent', attempts = attempts + 1, sent_at = NOW(), last_error = NULL, next_retry_at = NULL
+               WHERE outbox_id = %s""",
+            (outbox_id,),
+            commit=True
+        )
+        return
+
+    row = execute_query(
+        "SELECT attempts, max_attempts FROM email_outbox WHERE outbox_id = %s",
+        (outbox_id,),
+        fetchone=True
+    )
+    attempts = (row['attempts'] if row else 0) + 1
+    max_attempts = row['max_attempts'] if row else 5
+    if attempts >= max_attempts:
+        execute_query(
+            """UPDATE email_outbox
+               SET status = 'failed', attempts = %s, last_error = %s, next_retry_at = NULL
+               WHERE outbox_id = %s""",
+            (attempts, error_msg[:255], outbox_id),
+            commit=True
+        )
+    else:
+        backoff_mins = min(60, 2 ** attempts)
+        next_retry = (datetime.now() + timedelta(minutes=backoff_mins)).strftime('%Y-%m-%d %H:%M:%S')
+        execute_query(
+            """UPDATE email_outbox
+               SET status = 'pending', attempts = %s, last_error = %s, next_retry_at = %s
+               WHERE outbox_id = %s""",
+            (attempts, error_msg[:255], next_retry, outbox_id),
+            commit=True
+        )
+
+def _send_smtp_worker(to_email, subject, html_body, text_body, email_type='general', dedup_key=None):
+    """
+    Worker function that deduplicates via email_outbox, logs locally in dev only,
+    attempts SMTP delivery, and records real success or retryable failure.
+    """
+    _log_email_outbox(to_email, subject, text_body[:300] + ("..." if len(text_body) > 300 else ""))
+
+    outbox_id = _record_outbox_row(email_type, to_email, subject, html_body, text_body, dedup_key=dedup_key)
+    if outbox_id == 'duplicate':
+        print(f"[Email Service] Duplicate event skipped (dedup_key={dedup_key}).")
+        return
+
+    if not SMTP_HOST or not SMTP_USER:
+        print(f"[Email Service] SMTP not configured. Delivery skipped: '{subject}' -> {to_email}")
+        _update_outbox_result(outbox_id, sent=False, error_msg="SMTP not configured")
+        return
+
+    sent, err = _send_smtp_now(to_email, subject, html_body, text_body)
+    _update_outbox_result(outbox_id, sent=sent, error_msg=err)
+    if sent:
+        print(f"[Email Service] Successfully delivered email to {to_email}")
+    else:
+        print(f"[Email Service Warning] Failed to deliver SMTP email to {to_email}: {err}")
+
+def process_pending_emails(limit: int = 20) -> dict:
+    """
+    Retries pending/retryable emails stored in email_outbox.
+    Can be called from cron, CLI (`python backend/email_service.py`), or admin endpoint.
+    """
+    try:
+        lim = max(1, min(100, int(limit)))
+    except (ValueError, TypeError):
+        lim = 20
+
+    rows = execute_query(
+        """SELECT outbox_id, recipient_email, subject, body_text, body_html
+           FROM email_outbox
+           WHERE status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= NOW())
+           ORDER BY created_at ASC
+           LIMIT %s""",
+        (lim,),
+        fetchall=True
+    )
+    if rows is None:
+        return {'success': False, 'message': 'Database error loading email outbox.'}
+
+    processed = 0
+    sent_count = 0
+    failed_count = 0
+    for row in rows:
+        processed += 1
+        ok, err = _send_smtp_now(row['recipient_email'], row['subject'], row['body_html'], row['body_text'])
+        _update_outbox_result(row['outbox_id'], sent=ok, error_msg=err)
+        if ok:
+            sent_count += 1
+        else:
+            failed_count += 1
+
+    return {'success': True, 'processed': processed, 'sent': sent_count, 'failed': failed_count}
+
+def send_email_async(to_email: str, subject: str, html_body: str, text_body: str, email_type: str = 'general', dedup_key: str = None):
+    """
+    Queues and sends email synchronously on Vercel, or in a background thread locally.
     """
     if IS_VERCEL:
-        # Finish the SMTP attempt before the function response ends.
-        _send_smtp_worker(to_email, subject, html_body, text_body)
+        _send_smtp_worker(to_email, subject, html_body, text_body, email_type=email_type, dedup_key=dedup_key)
         return
     thread = threading.Thread(
         target=_send_smtp_worker,
-        args=(to_email, subject, html_body, text_body),
+        args=(to_email, subject, html_body, text_body, email_type, dedup_key),
         daemon=True
     )
     thread.start()
@@ -151,7 +280,7 @@ def send_verification_email(to_email: str, user_name: str, raw_token: str):
         <p style="font-size: 12px; word-break: break-all; color: #2563eb;">{safe_url}</p>"""
     )
     text = f"Welcome to ShopNow, {user_name}!\nPlease verify your account by visiting:\n{verify_url}\nThis link expires in 24 hours."
-    send_email_async(to_email, subject, html, text)
+    send_email_async(to_email, subject, html, text, email_type='verification', dedup_key=f"verify:{raw_token[:16]}")
 
 def send_welcome_email(to_email: str, user_name: str):
     """
@@ -172,7 +301,7 @@ def send_welcome_email(to_email: str, user_name: str):
         </p>"""
     )
     text = f"Hello {user_name},\nYour ShopNow account has been successfully verified!\nStart shopping at: {catalog_url}"
-    send_email_async(to_email, subject, html, text)
+    send_email_async(to_email, subject, html, text, email_type='welcome', dedup_key=f"welcome:{to_email.lower()}")
 
 def send_password_reset_email(to_email: str, user_name: str, raw_token: str):
     """
@@ -195,7 +324,7 @@ def send_password_reset_email(to_email: str, user_name: str, raw_token: str):
         <p style="font-size: 12px; word-break: break-all; color: #dc2626;">{safe_url}</p>"""
     )
     text = f"Hello {user_name},\nReset your ShopNow password at:\n{reset_url}\nThis link expires in 30 minutes. If you did not request this, ignore this email."
-    send_email_async(to_email, subject, html, text)
+    send_email_async(to_email, subject, html, text, email_type='password_reset', dedup_key=f"reset:{raw_token[:16]}")
 
 def send_password_changed_notification(to_email: str, user_name: str):
     """
@@ -260,7 +389,7 @@ def send_order_placed_email(to_email: str, user_name: str, order_id: int, total_
         </p>"""
     )
     text = f"Thank you for your order, {user_name}!\nOrder #ORD-{order_id}\nPayment Method: Cash on Delivery\nTotal: ${float(total_amount):.2f}\nItems:\n{text_items}\nView receipt: {order_url}"
-    send_email_async(to_email, subject, html, text)
+    send_email_async(to_email, subject, html, text, email_type='order_placed', dedup_key=f"order_placed:{order_id}")
 
 def send_order_status_update_email(to_email: str, user_name: str, order_id: int, new_status: str, notes: str = None):
     """
@@ -297,4 +426,8 @@ def send_order_status_update_email(to_email: str, user_name: str, order_id: int,
         </p>"""
     )
     text = f"Hello {user_name},\nOrder #ORD-{order_id} status updated to {new_status}.\n{desc}\nTrack order: {order_url}"
-    send_email_async(to_email, subject, html, text)
+    send_email_async(to_email, subject, html, text, email_type='order_status', dedup_key=f"order_status:{order_id}:{new_status}")
+
+if __name__ == '__main__':
+    print("Processing pending ShopNow email outbox...")
+    print(process_pending_emails())

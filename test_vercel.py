@@ -43,7 +43,7 @@ class VercelTests(unittest.TestCase):
         conn = MagicMock()
         with patch.object(entry, 'get_db_connection', return_value=conn):
             self.assertEqual(self.request('/api/ready')[0], 200)
-        self.assertEqual(conn.cursor.return_value.execute.call_count, 13)
+        self.assertEqual(conn.cursor.return_value.execute.call_count, 16)
         conn.close.assert_called_once()
     def test_query_preserved(self):
         import products
@@ -82,6 +82,26 @@ class VercelTests(unittest.TestCase):
         c.request('GET', '/%2e%2e/backend/config.py')
         resp = c.getresponse(); resp.read(); c.close()
         self.assertIn(resp.status, (403, 404))
+    def test_csrf_endpoint_and_rejection(self):
+        c = HTTPConnection('127.0.0.1', self.httpd.server_port)
+        c.request('GET', '/api/auth/csrf')
+        resp = c.getresponse(); data = json.loads(resp.read()); cookie = resp.getheader('Set-Cookie'); c.close()
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(data['success'])
+        self.assertIn('csrf_token=', cookie or '')
+
+        csrf_val = data['csrf_token']
+        # Missing header with cookie must be rejected (403)
+        c = HTTPConnection('127.0.0.1', self.httpd.server_port)
+        c.request('POST', '/api/register', body='{}', headers={'Content-Type': 'application/json', 'Cookie': f'csrf_token={csrf_val}'})
+        resp = c.getresponse(); resp.read(); c.close()
+        self.assertEqual(resp.status, 403)
+
+        # Matching header with cookie passes CSRF check (reaches validation 400)
+        c = HTTPConnection('127.0.0.1', self.httpd.server_port)
+        c.request('POST', '/api/register', body='{}', headers={'Content-Type': 'application/json', 'Cookie': f'csrf_token={csrf_val}', 'X-CSRF-Token': csrf_val})
+        resp = c.getresponse(); resp.read(); c.close()
+        self.assertEqual(resp.status, 400)
 
 if __name__ == '__main__':
     unittest.main()

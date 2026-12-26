@@ -7,17 +7,20 @@ Built with built-in modules: http.server, json, urllib, os, sys, ssl, decimal, d
 import os
 import sys
 import ssl
+import hmac
 import json
+import secrets
 import decimal
 import datetime
 import mimetypes
+from http.cookies import SimpleCookie
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse, unquote
 
 # Import Backend Business Logic Modules
 from config import (
     SERVER_HOST, SERVER_PORT, FRONTEND_DIR, 
-    USE_HTTPS, SSL_CERT_FILE, SSL_KEY_FILE
+    USE_HTTPS, SSL_CERT_FILE, SSL_KEY_FILE, IS_VERCEL
 )
 from database import init_db_schema
 import auth
@@ -27,6 +30,7 @@ import orders
 import admin
 import wishlist
 import reviews
+import email_service
 
 class CustomJSONEncoder(json.JSONEncoder):
     """
@@ -46,7 +50,7 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
     Includes OWASP security headers and path traversal mitigation.
     """
 
-    def _set_headers(self, status_code=200, content_type='application/json'):
+    def _set_headers(self, status_code=200, content_type='application/json', extra_headers=None):
         """
         Sets HTTP Response status code, CORS headers, Content-Type, and OWASP Security Headers.
         """
@@ -54,7 +58,7 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', content_type)
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE, PATCH')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Session-Token')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Session-Token, X-CSRF-Token')
         
         # OWASP Security Headers
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -62,7 +66,37 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
         self.send_header('X-XSS-Protection', '1; mode=block')
         self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
         self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self';")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.end_headers()
+
+    def _get_cookie(self, name: str):
+        cookie_header = self.headers.get('Cookie', '')
+        if not cookie_header:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(cookie_header)
+            morsel = jar.get(name)
+            return morsel.value if morsel else None
+        except Exception:
+            return None
+
+    def _has_valid_csrf(self) -> bool:
+        """
+        Double-submit cookie CSRF validation.
+        Enforced whenever a request relies on session cookies OR carries the csrf_token cookie.
+        Bearer-token-only API calls without cookies remain supported for non-browser clients.
+        """
+        uses_cookie_auth = bool(self._get_cookie('shopnow_session') or self._get_cookie('shopnow_admin_session'))
+        csrf_cookie = self._get_cookie('csrf_token')
+        if not uses_cookie_auth and not csrf_cookie:
+            return True
+        csrf_header = self.headers.get('X-CSRF-Token', '').strip()
+        if not csrf_cookie or not csrf_header:
+            return False
+        return hmac.compare_digest(csrf_cookie, csrf_header)
 
     def do_OPTIONS(self):
         """
@@ -96,11 +130,11 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
 
         return auth.get_session(token)
 
-    def _send_json(self, data, status_code=200):
+    def _send_json(self, data, status_code=200, extra_headers=None):
         """
         Sends JSON response using the custom JSON encoder.
         """
-        self._set_headers(status_code, 'application/json')
+        self._set_headers(status_code, 'application/json', extra_headers=extra_headers)
         payload = json.dumps(data, cls=CustomJSONEncoder).encode('utf-8')
         self.wfile.write(payload)
 
@@ -168,6 +202,16 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
         # ------------------------------------------------------------------
         # PUBLIC GET ENDPOINTS
         # ------------------------------------------------------------------
+        if path == '/api/auth/csrf':
+            csrf_token = self._get_cookie('csrf_token') or secrets.token_hex(32)
+            secure_attr = '; Secure' if (IS_VERCEL or USE_HTTPS) else ''
+            cookie_hdr = f"csrf_token={csrf_token}; Path=/; SameSite=Lax{secure_attr}"
+            self._send_json(
+                {'success': True, 'csrf_token': csrf_token},
+                extra_headers=[('Set-Cookie', cookie_hdr)]
+            )
+            return
+
         if path == '/api/products':
             category_id = query.get('category', [None])[0]
             search_q = query.get('search', [None])[0]
@@ -367,6 +411,14 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json({'success': True, 'reviews': revs})
 
+            elif path == '/api/admin/audit-log':
+                lim = query.get('limit', [50])[0]
+                logs = admin.get_audit_log(lim)
+                if logs is None:
+                    self._send_json({'success': False, 'message': 'Database error loading audit log.'}, 500)
+                    return
+                self._send_json({'success': True, 'logs': logs})
+
             else:
                 self._send_json({'success': False, 'message': 'Admin GET endpoint not found'}, 404)
             return
@@ -378,6 +430,10 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
         """
         Routes API POST Requests
         """
+        if not self._has_valid_csrf():
+            self._send_json({'success': False, 'message': 'Invalid or missing CSRF token.'}, 403)
+            return
+
         session = self._get_auth_session()
         ip_addr = self._get_client_ip()
         user_agent = self.headers.get('User-Agent', '')
@@ -406,8 +462,9 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
 
         elif path == '/api/auth/forgot-password':
             email = data.get('email', '')
-            res = auth.request_password_reset(email)
-            self._send_json(res)
+            res = auth.request_password_reset(email, ip_address=ip_addr)
+            status_code = 200 if res.get('success') else 429 if 'Too many' in res.get('message', '') else 400
+            self._send_json(res, status_code)
             return
 
         elif path == '/api/auth/reset-password':
@@ -527,7 +584,28 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
             elif path == '/api/admin/product/delete':
                 p_id = data.get('productId') or data.get('product_id')
                 res = admin.delete_product(p_id)
+                if res.get('success'):
+                    admin.log_admin_action(session['user_id'], admin.get_admin_username(session['user_id']), 'product_archive', 'product', p_id, 'Archived product')
                 self._send_json(res)
+
+            elif path == '/api/admin/product/restore':
+                p_id = data.get('productId') or data.get('product_id')
+                admin_name = admin.get_admin_username(session['user_id'])
+                res = admin.restore_product(p_id, admin_id=session['user_id'], admin_username=admin_name)
+                status_code = 200 if res.get('success') else 400
+                self._send_json(res, status_code)
+
+            elif path == '/api/admin/category/add':
+                admin_name = admin.get_admin_username(session['user_id'])
+                res = admin.add_category(data, admin_id=session['user_id'], admin_username=admin_name)
+                status_code = 200 if res.get('success') else 400
+                self._send_json(res, status_code)
+
+            elif path == '/api/admin/category/update':
+                admin_name = admin.get_admin_username(session['user_id'])
+                res = admin.update_category(data, admin_id=session['user_id'], admin_username=admin_name)
+                status_code = 200 if res.get('success') else 400
+                self._send_json(res, status_code)
 
             elif path == '/api/admin/order/status':
                 o_id = data.get('order_id')
@@ -535,12 +613,30 @@ class ShopNowRequestHandler(BaseHTTPRequestHandler):
                 notes = data.get('notes')
                 admin_name = admin.get_admin_username(session['user_id'])
                 res = admin.update_order_status(o_id, new_status, admin_username=admin_name, notes=notes)
+                if res.get('success'):
+                    admin.log_admin_action(session['user_id'], admin_name, 'order_status_update', 'order', o_id, f"Status -> {new_status}")
                 status_code = 200 if res.get('success') else 400
+                self._send_json(res, status_code)
+
+            elif path == '/api/admin/order/payment-status':
+                o_id = data.get('order_id')
+                pay_status = data.get('payment_status')
+                admin_name = admin.get_admin_username(session['user_id'])
+                res = admin.update_payment_status(o_id, pay_status, admin_id=session['user_id'], admin_username=admin_name)
+                status_code = 200 if res.get('success') else 400
+                self._send_json(res, status_code)
+
+            elif path == '/api/admin/emails/retry':
+                lim = data.get('limit', 20)
+                res = email_service.process_pending_emails(limit=lim)
+                status_code = 200 if res.get('success') else 500
                 self._send_json(res, status_code)
 
             elif path == '/api/admin/review/delete':
                 r_id = data.get('review_id')
                 res = reviews.delete_review(session['user_id'], r_id, is_admin=True)
+                if res.get('success'):
+                    admin.log_admin_action(session['user_id'], admin.get_admin_username(session['user_id']), 'review_delete', 'review', r_id, 'Moderated/deleted review')
                 self._send_json(res)
 
             else:

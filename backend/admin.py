@@ -4,6 +4,7 @@ Admin Management Backend Module (Pure Python + MySQL)
 Includes product management, status updating, review moderation, and email alerts.
 """
 
+import re
 from urllib.parse import urlparse
 from database import execute_query, get_db_connection
 from auth import (
@@ -11,6 +12,112 @@ from auth import (
     check_login_rate_limit, record_login_attempt
 )
 import email_service
+
+ALLOWED_PAYMENT_STATUSES = {'Unpaid', 'Paid', 'Refunded'}
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r'[^a-z0-9]+', '-', (name or '').strip().lower()).strip('-')
+    return slug[:120] or 'category'
+
+def log_admin_action(admin_id: int, admin_username: str, action: str, target_type: str, target_id=None, details: str = None):
+    """Records administrative actions in admin_audit_log. Never logs secrets or tokens."""
+    execute_query(
+        """INSERT INTO admin_audit_log (admin_id, admin_username, action, target_type, target_id, details)
+           VALUES (%s, %s, %s, %s, %s, %s)""",
+        (
+            admin_id,
+            (admin_username or 'admin')[:50],
+            (action or '')[:80],
+            (target_type or '')[:50],
+            str(target_id)[:64] if target_id is not None else None,
+            (details or '')[:255] if details else None
+        ),
+        commit=True
+    )
+
+def get_audit_log(limit: int = 50):
+    """Retrieves recent admin audit log entries."""
+    try:
+        lim = max(1, min(200, int(limit)))
+    except (ValueError, TypeError):
+        lim = 50
+    return execute_query(
+        """SELECT audit_id, admin_id, admin_username, action, target_type, target_id, details, created_at
+           FROM admin_audit_log
+           ORDER BY audit_id DESC
+           LIMIT %s""",
+        (lim,),
+        fetchall=True
+    )
+
+def add_category(data: dict, admin_id: int = None, admin_username: str = 'admin'):
+    """Creates a new product category with a unique slug."""
+    name = str(data.get('categoryName') or data.get('category_name') or '').strip()
+    if not name or len(name) < 2 or len(name) > 100:
+        return {'success': False, 'message': 'Category name must be between 2 and 100 characters.'}
+    slug = _slugify(str(data.get('slug') or name))
+    cat_id = execute_query(
+        "INSERT INTO categories (category_name, slug) VALUES (%s, %s)",
+        (name, slug),
+        commit=True
+    )
+    if not cat_id:
+        return {'success': False, 'message': 'Could not create category (name or slug may already exist).'}
+    log_admin_action(admin_id, admin_username, 'category_create', 'category', cat_id, f"Created category '{name}'")
+    return {'success': True, 'message': 'Category created successfully.', 'category_id': cat_id, 'slug': slug}
+
+def update_category(data: dict, admin_id: int = None, admin_username: str = 'admin'):
+    """Updates an existing category name and slug."""
+    try:
+        cat_id = int(data.get('categoryId') or data.get('category_id'))
+    except (ValueError, TypeError):
+        return {'success': False, 'message': 'Valid category ID is required.'}
+    name = str(data.get('categoryName') or data.get('category_name') or '').strip()
+    if not name or len(name) < 2 or len(name) > 100:
+        return {'success': False, 'message': 'Category name must be between 2 and 100 characters.'}
+    slug = _slugify(str(data.get('slug') or name))
+    res = execute_query(
+        "UPDATE categories SET category_name = %s, slug = %s WHERE category_id = %s",
+        (name, slug, cat_id),
+        commit=True
+    )
+    if res is None:
+        return {'success': False, 'message': 'Could not update category in database.'}
+    log_admin_action(admin_id, admin_username, 'category_update', 'category', cat_id, f"Updated category to '{name}'")
+    return {'success': True, 'message': 'Category updated successfully.'}
+
+def restore_product(product_id: int, admin_id: int = None, admin_username: str = 'admin'):
+    """Restores a previously archived/deactivated product."""
+    try:
+        p_id = int(product_id)
+    except (ValueError, TypeError):
+        return {'success': False, 'message': 'Valid product ID is required.'}
+    res = execute_query("UPDATE products SET is_active = 1 WHERE product_id = %s", (p_id,), commit=True)
+    if res is None:
+        return {'success': False, 'message': 'Failed to restore product in database.'}
+    log_admin_action(admin_id, admin_username, 'product_restore', 'product', p_id, 'Restored product to active catalog')
+    return {'success': True, 'message': 'Product restored to active catalog.'}
+
+def update_payment_status(order_id: int, payment_status: str, admin_id: int = None, admin_username: str = 'admin'):
+    """Updates payment collection status separately from fulfillment/delivery status."""
+    if payment_status not in ALLOWED_PAYMENT_STATUSES:
+        return {'success': False, 'message': f"Invalid payment status. Must be one of: {', '.join(sorted(ALLOWED_PAYMENT_STATUSES))}"}
+    try:
+        if isinstance(order_id, bool) or isinstance(order_id, float):
+            raise ValueError()
+        o_id = int(order_id)
+        if o_id <= 0:
+            raise ValueError()
+    except (ValueError, TypeError):
+        return {'success': False, 'message': 'Invalid order ID format.'}
+    existing = execute_query("SELECT order_id FROM orders WHERE order_id = %s", (o_id,), fetchone=True)
+    if not existing:
+        return {'success': False, 'message': 'Order not found.'}
+    res = execute_query("UPDATE orders SET payment_status = %s WHERE order_id = %s", (payment_status, o_id), commit=True)
+    if res is None:
+        return {'success': False, 'message': 'Failed to update payment status in database.'}
+    log_admin_action(admin_id, admin_username, 'payment_status_update', 'order', o_id, f"Payment status set to {payment_status}")
+    return {'success': True, 'message': f'Order #{o_id} payment status updated to {payment_status}.'}
 
 ALLOWED_ORDER_TRANSITIONS = {
     'Pending': {'Confirmed', 'Processing', 'Shipped', 'Cancelled'},
@@ -265,9 +372,11 @@ def get_admin_orders(status_filter=None, search_query=None):
     Retrieves all customer orders with buyer contact info from MySQL.
     """
     query = """
-        SELECT o.order_id, o.user_id, o.total_amount, o.payment_method, 
-               o.shipping_address, o.order_status, o.order_date,
-               u.name AS customer_name, u.email AS customer_email, u.phone AS customer_phone
+        SELECT o.order_id, o.user_id, o.subtotal, o.shipping_fee, o.total_amount,
+               o.payment_method, o.payment_status, o.shipping_address, o.order_status, o.order_date,
+               COALESCE(o.customer_name, u.name) AS customer_name,
+               COALESCE(o.customer_email, u.email) AS customer_email,
+               COALESCE(o.customer_phone, u.phone) AS customer_phone
         FROM orders o
         JOIN users u ON o.user_id = u.user_id
     """
@@ -293,9 +402,11 @@ def get_admin_orders(status_filter=None, search_query=None):
 
     for o in orders:
         items = execute_query(
-            """SELECT oi.order_item_id, oi.product_id, oi.quantity, oi.price, p.product_name 
+            """SELECT oi.order_item_id, oi.product_id, oi.quantity, oi.price,
+                      COALESCE(oi.product_name, p.product_name) AS product_name,
+                      COALESCE(oi.product_sku, p.sku) AS product_sku
                FROM order_items oi
-               JOIN products p ON oi.product_id = p.product_id
+               LEFT JOIN products p ON oi.product_id = p.product_id
                WHERE oi.order_id = %s""",
             (o['order_id'],),
             fetchall=True

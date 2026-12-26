@@ -15,9 +15,36 @@ const STORAGE_KEYS = {
 // Relative API Base URL (served from the same Python server origin)
 const API_BASE_URL = '/api';
 
+let cachedCsrfToken = null;
+
+function readCookie(name) {
+    const match = document.cookie.match(new RegExp('(^|;\\s*)' + name + '=([^;]*)'));
+    return match ? decodeURIComponent(match[2]) : null;
+}
+
+async function ensureCsrfToken() {
+    const fromCookie = readCookie('csrf_token');
+    if (fromCookie) {
+        cachedCsrfToken = fromCookie;
+        return fromCookie;
+    }
+    if (cachedCsrfToken) return cachedCsrfToken;
+    try {
+        const res = await fetch(`${API_BASE_URL}/auth/csrf`, { method: 'GET', credentials: 'same-origin' });
+        if (res.ok) {
+            const data = await res.json();
+            if (data && data.csrf_token) {
+                cachedCsrfToken = data.csrf_token;
+                return cachedCsrfToken;
+            }
+        }
+    } catch (e) {}
+    return null;
+}
+
 /**
  * Universal Async API Fetch Helper for Python Backend Communication.
- * Automatically attaches session authorization headers and handles error responses.
+ * Automatically attaches session authorization & CSRF headers and handles error responses.
  */
 async function apiFetch(endpoint, method = 'GET', data = null, isAdmin = false) {
     try {
@@ -32,9 +59,18 @@ async function apiFetch(endpoint, method = 'GET', data = null, isAdmin = false) 
             headers['X-Session-Token'] = token;
         }
 
+        // Attach CSRF token on state-changing requests
+        if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+            const csrf = await ensureCsrfToken();
+            if (csrf) {
+                headers['X-CSRF-Token'] = csrf;
+            }
+        }
+
         const options = {
             method: method,
-            headers: headers
+            headers: headers,
+            credentials: 'same-origin'
         };
 
         if (data && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
